@@ -22,7 +22,7 @@ function rangeFetch(files) {
     const body = files[url.split('/').at(-1)];
     const range = init.headers.Range;
     const [, from, to] = /bytes=(\d*)-(\d*)/.exec(range);
-    const start = from === '' ? body.length - Number(to) : Number(from);
+    const start = from === '' ? Math.max(0, body.length - Number(to)) : Number(from);
     const end = from === '' ? body.length - 1 : Math.min(Number(to), body.length - 1);
     return new Response(body.subarray(start, end + 1), {
       status: 206,

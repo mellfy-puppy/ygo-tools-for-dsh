@@ -2,12 +2,12 @@
 
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { cp, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DEFAULT_CARDS_DB_PATH, openCardsDatabase } from './cards-db.js';
-import { pullMissingCardData, pullMissingScripts } from './incremental-download.js';
+import { openCardsDatabase } from './cards-db.js';
+import { normalizeBanlistName, pullMissingCardData, pullMissingScripts } from './incremental-download.js';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(MODULE_DIR, '../..');
@@ -26,11 +26,6 @@ export const DEFAULT_PRERELEASE_YPK_URL = 'https://cdn02.moecube.com:444/ygopro-
 export const DEFAULT_PRERELEASE_VERSION_URL = 'https://cdn02.moecube.com:444/ygopro-super-pre/versions/master/version.txt';
 export const DEFAULT_PRERELEASE_CATALOG_URL = 'https://cdn02.moecube.com:444/ygopro-super-pre/versions/master/test-release-v2.json';
 
-const DEFAULT_TIMEOUT_MS = 120000;
-const DEFAULT_NETWORK_RETRY_COUNT = 2;
-const DEFAULT_SCRIPT_DOWNLOAD_CONCURRENCY = 12;
-const REQUIRED_ENGINE_SUPPORT_SCRIPTS = Object.freeze(['constant.lua', 'utility.lua', 'procedure.lua']);
-
 /** @typedef {{ dataDir?: string, cardsUrl?: string, lflistUrl?: string, stringsUrl?: string, timeoutMs?: number, fetchImpl?: typeof fetch, progress?: boolean, onProgress?: (progress: { phase: string, message: string, elapsedMs: number }) => void, scriptConcurrency?: number }} CardDataUpdateOptions */
 /** @typedef {{ path: string, exists: boolean, size: number, sha256: string | null, updatedAt: string | null }} DataFileStatus */
 /** @typedef {{ name: string, hash: number, entries: Map<number, number>, sections: Record<string, number[]> }} BanlistRecord */
@@ -43,19 +38,22 @@ export function getYgoproDataPaths(options = {}) {
   const activeDataDir = resolve(readString(options.activeDataDir) ?? bundledDataDir);
   const prereleaseDir = resolve(readString(options.prereleaseDir) ?? resolve(activeDataDir, 'prerelease'));
   const prereleaseScriptsDir = resolve(readString(options.prereleaseScriptsDir) ?? resolve(prereleaseDir, 'script'));
+  const cardsPath = resolve(options.cardsPath ?? resolve(activeDataDir, 'cards.cdb'));
+  const prereleaseReleaseDbPath = resolve(options.prereleaseReleaseDbPath ?? resolve(prereleaseDir, 'test-release.cdb'));
+  const prereleaseUpdateDbPath = resolve(options.prereleaseUpdateDbPath ?? resolve(prereleaseDir, 'test-update.cdb'));
   return {
     dataDir,
     scriptsDir,
-    cardsPath: resolve(activeDataDir, 'cards.cdb'),
+    cardsPath,
     lflistPath: resolve(activeDataDir, 'lflist.conf'),
     stringsPath: resolve(activeDataDir, 'strings.conf'),
     prereleaseDir,
-    prereleaseReleaseDbPath: resolve(prereleaseDir, 'test-release.cdb'),
-    prereleaseUpdateDbPath: resolve(prereleaseDir, 'test-update.cdb'),
+    prereleaseReleaseDbPath,
+    prereleaseUpdateDbPath,
     prereleaseStringsPath: resolve(prereleaseDir, 'test-strings.conf'),
     prereleaseScriptsDir,
-    cardDbPaths: [resolve(prereleaseDir, 'test-update.cdb'), resolve(prereleaseDir, 'test-release.cdb'), resolve(activeDataDir, 'cards.cdb')],
-    scriptDirs: [prereleaseScriptsDir, scriptsDir],
+    cardDbPaths: options.cardDbPaths ?? [prereleaseUpdateDbPath, prereleaseReleaseDbPath, cardsPath],
+    scriptDirs: options.scriptDirs ?? [prereleaseScriptsDir, scriptsDir],
   };
 }
 
@@ -63,145 +61,11 @@ export async function refreshCardDataSources(options = {}) {
   return pullMissingCardData(getYgoproDataPaths(options), options);
 }
 
-async function settleAllOrThrow(promises) {
-  const results = await Promise.allSettled(promises);
-  const failure = results.find((result) => result.status === 'rejected');
-  if (failure?.status === 'rejected') throw failure.reason;
-  return results.map((result) => result.status === 'fulfilled' ? result.value : undefined);
-}
-
 export async function refreshEngineCardScripts(pathsOrOptions = {}, maybeOptions = {}) {
-  const paths = pathsOrOptions?.cardsPath ? pathsOrOptions : getYgoproDataPaths(pathsOrOptions);
-  const options = pathsOrOptions?.cardsPath ? maybeOptions : pathsOrOptions;
+  const resolvedPaths = Boolean(pathsOrOptions?.cardDbPaths && pathsOrOptions?.scriptDirs && pathsOrOptions?.prereleaseScriptsDir);
+  const paths = resolvedPaths ? pathsOrOptions : getYgoproDataPaths(pathsOrOptions);
+  const options = resolvedPaths ? maybeOptions : pathsOrOptions;
   return pullMissingScripts(paths, options);
-}
-
-async function refreshOnlineCardScripts(paths, options) {
-  const JSZip = requireSkillDependency('jszip');
-  const archive = await JSZip.loadAsync(options.archiveBytes);
-  for (const entry of Object.values(archive.files)) {
-    const original = String(entry.unsafeOriginalName ?? entry.name).replace(/\\/g, '/');
-    if (original.startsWith('/') || original.split('/').includes('..')) throw new Error(`Unsafe Koishi script archive path: ${original}`);
-  }
-  const archiveFiles = Object.values(archive.files)
-    .filter((entry) => !entry.dir && isAllowedYgoproScriptPath(entry.name));
-  const archiveNames = new Set(archiveFiles.map((entry) => entry.name));
-  for (const name of REQUIRED_ENGINE_SUPPORT_SCRIPTS) {
-    if (!archiveNames.has(name)) throw new Error(`Official script archive is missing ${name}.`);
-  }
-
-  const concurrency = normalizeConcurrency(options.scriptConcurrency, DEFAULT_SCRIPT_DOWNLOAD_CONCURRENCY);
-  const extracted = await mapWithConcurrency(archiveFiles, concurrency, async (entry) => {
-    const bytes = await entry.async('nodebuffer');
-    return { path: entry.name, bytes };
-  });
-
-  const extractionDir = resolve(dirname(paths.scriptsDir), `.${basename(paths.scriptsDir)}-staging-${process.pid}-${Date.now()}`);
-  await rm(extractionDir, { recursive: true, force: true });
-  await mkdir(extractionDir, { recursive: true });
-  const results = await mapWithConcurrency(extracted, concurrency, async ({ path, bytes }) => {
-    const targetPath = resolveSafeScriptPath(extractionDir, path);
-    await mkdir(dirname(targetPath), { recursive: true });
-    await writeFile(targetPath, bytes);
-    return { path, bytes: bytes.length };
-  });
-  await replaceDirectoryAtomically(extractionDir, paths.scriptsDir);
-  const cardScriptCount = results.filter((result) => /^c\d+\.lua$/.test(result.path)).length;
-  return {
-    ok: true,
-    mode: 'official-archive',
-    url: readString(options.scriptArchiveUrl) ?? DEFAULT_YGOPRO_SCRIPTS_ARCHIVE_URL,
-    count: results.length,
-    cardScriptCount,
-    missing: [],
-    archiveSha256: sha256(options.archiveBytes),
-    extractedFileSamples: results.slice(0, 10).map((result) => result.path),
-    staging: { mode: 'complete', files: results.length },
-    path: paths.scriptsDir,
-  };
-}
-
-async function installPrereleasePackage(paths, options) {
-  const JSZip = requireSkillDependency('jszip');
-  const archive = await JSZip.loadAsync(options.ypkBytes);
-  const entries = Object.values(archive.files).filter((entry) => !entry.dir);
-  for (const entry of entries) {
-    const originalName = String(entry.unsafeOriginalName ?? entry.name).replace(/\\/g, '/');
-    if (originalName.startsWith('/') || originalName.split('/').includes('..')) {
-      throw new Error(`Unsafe prerelease YPK path: ${originalName}`);
-    }
-  }
-
-  const requiredFiles = ['test-release.cdb', 'test-update.cdb', 'test-strings.conf'];
-  for (const fileName of requiredFiles) {
-    if (!archive.file(fileName)) throw new Error(`Official prerelease YPK is missing ${fileName}.`);
-  }
-
-  await rm(paths.prereleaseDir, { recursive: true, force: true });
-  await mkdir(paths.prereleaseDir, { recursive: true });
-  const extracted = [];
-  for (const entry of entries) {
-    const name = String(entry.name).replace(/\\/g, '/');
-    if (!requiredFiles.includes(name) && !/^script\/[A-Za-z0-9_]+\.lua$/.test(name)) continue;
-    const bytes = await entry.async('nodebuffer');
-    const targetPath = resolveSafePrereleasePath(paths.prereleaseDir, name);
-    await mkdir(dirname(targetPath), { recursive: true });
-    await writeFile(targetPath, bytes);
-    extracted.push({ name, bytes: bytes.length, sha256: sha256(bytes) });
-  }
-
-  const version = Buffer.from(options.versionBytes).toString('utf8').trim();
-  if (!/^\d+$/.test(version)) throw new Error(`Invalid official prerelease version: ${version || '<empty>'}`);
-  let catalog;
-  try {
-    catalog = JSON.parse(Buffer.from(options.catalogBytes).toString('utf8'));
-  } catch (error) {
-    throw new Error(`Official prerelease catalog is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  if (!Array.isArray(catalog)) throw new Error('Official prerelease catalog must be an array.');
-
-  const releaseCards = await readCardIdentityIndex(paths.prereleaseReleaseDbPath);
-  const updateCards = await readCardIdentityIndex(paths.prereleaseUpdateDbPath);
-  const releaseRuntime = await readCardRuntimeIndex(paths.prereleaseReleaseDbPath);
-  const scriptNames = new Set(extracted.filter((item) => item.name.startsWith('script/')).map((item) => basename(item.name)));
-  const catalogComparison = comparePrereleaseCatalog(releaseCards, releaseRuntime, catalog, scriptNames);
-  const { releaseById, catalogById, missingFromCatalog, nameMismatches, pendingCatalogCards } = catalogComparison;
-  // The catalog owns display names. Publication skew must not block a database update.
-  const catalogNameUpdates = await applyCatalogNames(
-    [paths.prereleaseReleaseDbPath, paths.prereleaseUpdateDbPath], catalogById,
-  );
-
-  const missingReleaseScripts = releaseRuntime
-    .filter(cardRequiresScript)
-    .filter((card) => !scriptNames.has(`c${card.id}.lua`) && !(card.alias > 0 && scriptNames.has(`c${card.alias}.lua`)))
-    .map((card) => card.id);
-
-  return {
-    ok: true,
-    mode: 'official-mycard-super-pre-ypk',
-    url: options.ypkUrl,
-    version,
-    archiveSha256: sha256(options.ypkBytes),
-    catalogSha256: sha256(options.catalogBytes),
-    releaseCardCount: releaseCards.length,
-    nonTokenReleaseCardCount: releaseById.size,
-    tokenCount: releaseCards.length - releaseById.size,
-    updateCardCount: updateCards.length,
-    catalogCardCount: catalogById.size,
-    catalogMatched: pendingCatalogCards.length === 0 && missingFromCatalog.length === 0 && nameMismatches.length === 0,
-    catalogCoversRelease: missingFromCatalog.length === 0,
-    catalogNameAuthority: 'official-catalog',
-    catalogNameUpdates,
-    missingFromCatalog,
-    nameMismatches,
-    missingReleaseScripts,
-    pendingCatalogCardCount: pendingCatalogCards.length,
-    pendingCatalogCards,
-    scriptCount: scriptNames.size,
-    extractedFileCount: extracted.length,
-    staging: { mode: 'complete-prerelease', files: extracted.length },
-    path: paths.prereleaseDir,
-  };
 }
 
 export function comparePrereleaseCatalog(releaseCards, releaseRuntime, catalog, scriptNames = new Set()) {
@@ -242,100 +106,6 @@ export function comparePrereleaseCatalog(releaseCards, releaseRuntime, catalog, 
   };
 }
 
-async function applyCatalogNames(databasePaths, catalogById) {
-  const initSqlJs = requireSkillDependency('sql.js');
-  const SQL = await initSqlJs();
-  const updates = [];
-  for (const path of databasePaths) {
-    const db = new SQL.Database(await readFile(path));
-    try {
-      const rows = db.exec('SELECT id, name FROM texts')[0]?.values ?? [];
-      let changed = false;
-      for (const [id, name] of rows) {
-        const catalog = catalogById.get(Number(id));
-        if (!catalog || String(name) === catalog.name) continue;
-        db.run('UPDATE texts SET name = ? WHERE id = ?', [catalog.name, Number(id)]);
-        updates.push({ database: basename(path), id: Number(id), previousName: String(name), name: catalog.name });
-        changed = true;
-      }
-      if (changed) await writeFile(path, db.export());
-    } finally {
-      db.close();
-    }
-  }
-  return updates;
-}
-
-function resolveSafePrereleasePath(rootDir, relativePath) {
-  const root = resolve(rootDir);
-  const target = resolve(root, relativePath);
-  if (target !== root && !target.startsWith(`${root}\\`) && !target.startsWith(`${root}/`)) {
-    throw new Error(`Prerelease YPK path escapes the target directory: ${relativePath}`);
-  }
-  return target;
-}
-
-async function replaceDirectoryAtomically(sourceDir, targetDir) {
-  const backupDir = resolve(dirname(targetDir), `.${basename(targetDir)}-backup-${process.pid}-${Date.now()}`);
-  let targetMoved = false;
-  try {
-    const targetExists = await stat(targetDir).then(() => true).catch(() => false);
-    if (targetExists) {
-      await rename(targetDir, backupDir);
-      targetMoved = true;
-    }
-    await rename(sourceDir, targetDir);
-  } catch (error) {
-    await rm(targetDir, { recursive: true, force: true }).catch(() => {});
-    if (targetMoved) await rename(backupDir, targetDir).catch(() => {});
-    throw error;
-  }
-  if (targetMoved) await rm(backupDir, { recursive: true, force: true });
-}
-
-function isAllowedYgoproScriptPath(path) {
-  return /^(?:[A-Za-z0-9_]+\.lua|patches\/[A-Za-z0-9_-]+\.lua)$/.test(String(path ?? ''));
-}
-
-function resolveSafeScriptPath(scriptsDir, relativePath) {
-  if (!isAllowedYgoproScriptPath(relativePath)) throw new Error(`Unsafe Koishi script archive path: ${relativePath}`);
-  const root = resolve(scriptsDir);
-  const target = resolve(root, relativePath);
-  if (target !== root && !target.startsWith(`${root}\\`) && !target.startsWith(`${root}/`)) {
-    throw new Error(`Koishi script path escapes the target directory: ${relativePath}`);
-  }
-  return target;
-}
-
-async function downloadBytes(url, options) {
-  return fetchWithRetry(url, options, async (response) => {
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (bytes.length === 0) throw new Error('Downloaded file is empty.');
-    return bytes;
-  });
-}
-
-async function readCardIdentityIndex(path) {
-  const initSqlJs = requireSkillDependency('sql.js');
-  const SQL = await initSqlJs();
-  const db = new SQL.Database(await readFile(path));
-  try {
-    const result = db.exec('SELECT id, name FROM texts')[0];
-    return (result?.values ?? []).map(([id, name]) => ({ id: Number(id), name: String(name ?? '') }));
-  } finally {
-    db.close();
-  }
-}
-
-async function readLayeredCardIdentityIndex(paths) {
-  const byId = new Map();
-  for (const path of [...paths.cardDbPaths].reverse()) {
-    const cards = await readCardIdentityIndex(path).catch(() => []);
-    for (const card of cards) byId.set(card.id, card);
-  }
-  return [...byId.values()];
-}
-
 async function readCardRuntimeIndex(path) {
   const initSqlJs = requireSkillDependency('sql.js');
   const SQL = await initSqlJs();
@@ -357,91 +127,6 @@ async function readLayeredCardRuntimeIndex(paths) {
   return [...byId.values()];
 }
 
-function buildIdMigrations(before, after) {
-  const afterByName = new Map();
-  for (const card of after) {
-    const key = normalizeCardQuery(card.name);
-    if (!key) continue;
-    const values = afterByName.get(key) ?? [];
-    values.push(card);
-    afterByName.set(key, values);
-  }
-  return before.flatMap((oldCard) => {
-    const matches = afterByName.get(normalizeCardQuery(oldCard.name)) ?? [];
-    if (matches.some((card) => card.id === oldCard.id) || matches.length !== 1) return [];
-    return [{ oldId: oldCard.id, newId: matches[0].id, name: matches[0].name }];
-  }).sort((left, right) => left.oldId - right.oldId);
-}
-
-async function readExistingMigrations(path) {
-  try {
-    const payload = JSON.parse(await readFile(path, 'utf8'));
-    return Array.isArray(payload?.migrations) ? payload.migrations : [];
-  } catch {
-    return [];
-  }
-}
-
-function mergeIdMigrations(...groups) {
-  const byOldId = new Map();
-  for (const migration of groups.flat()) {
-    const oldId = readPositiveInteger(migration?.oldId);
-    const newId = readPositiveInteger(migration?.newId);
-    if (!oldId || !newId || oldId === newId) continue;
-    byOldId.set(oldId, { oldId, newId, name: readString(migration?.name) ?? String(newId) });
-  }
-  return [...byOldId.values()].sort((left, right) => left.oldId - right.oldId);
-}
-
-async function installStagedResources(staged, active, migrationPath, scripts) {
-  if (scripts?.staging?.mode !== 'complete') throw new Error('Refusing to install a partial engine script update.');
-  const stagedDataDir = dirname(staged.cardsPath);
-  const activeDataDir = dirname(active.cardsPath);
-  const stagedLayoutOk = resolve(staged.scriptsDir) === resolve(stagedDataDir, 'ygopro-scripts')
-    && resolve(staged.prereleaseDir) === resolve(stagedDataDir, 'prerelease')
-    && resolve(migrationPath) === resolve(stagedDataDir, 'id-migrations.json');
-  const activeLayoutOk = resolve(active.scriptsDir) === resolve(activeDataDir, 'ygopro-scripts')
-    && resolve(active.prereleaseDir) === resolve(activeDataDir, 'prerelease');
-  if (!stagedLayoutOk || !activeLayoutOk) {
-    throw new Error('Atomic data refresh requires formal and prerelease resources to share one lib directory.');
-  }
-
-  const managedNames = new Set([
-    'cards.cdb',
-    'lflist.conf',
-    'strings.conf',
-    'supplemental-cards.json',
-    'prerelease',
-    'id-migrations.json',
-    'ygopro-scripts',
-  ]);
-  for (const entry of await readdir(activeDataDir, { withFileTypes: true }).catch(() => [])) {
-    if (managedNames.has(entry.name)) continue;
-    await cp(resolve(activeDataDir, entry.name), resolve(stagedDataDir, entry.name), {
-      recursive: entry.isDirectory(),
-      force: false,
-      errorOnExist: true,
-    });
-  }
-
-  const backupDir = resolve(dirname(activeDataDir), `.${basename(activeDataDir)}-backup-${process.pid}-${Date.now()}`);
-  let activeMoved = false;
-  let stagedInstalled = false;
-  try {
-    await rename(activeDataDir, backupDir);
-    activeMoved = true;
-    await rename(stagedDataDir, activeDataDir);
-    stagedInstalled = true;
-  } catch (error) {
-    if (stagedInstalled) await rm(activeDataDir, { recursive: true, force: true }).catch(() => {});
-    if (activeMoved) {
-      await rename(backupDir, activeDataDir).catch(() => {});
-    }
-    throw error;
-  }
-  await rm(backupDir, { recursive: true, force: true });
-}
-
 export async function inspectCardDataSources(options = {}) {
   const paths = getYgoproDataPaths(options);
   const verification = await verifyUpdatedData(paths);
@@ -449,14 +134,10 @@ export async function inspectCardDataSources(options = {}) {
     ok: true,
     data: {
       paths,
-      activeCardsPath: DEFAULT_CARDS_DB_PATH,
-      defaultLookupPriority: [
-        'prerelease/test-update.cdb',
-        'prerelease/test-release.cdb',
-        'lib/cards.cdb',
-      ],
+      activeCardsPath: paths.cardsPath,
+      defaultLookupPriority: paths.cardDbPaths,
       files: {
-        activeCards: await getDataFileStatus(DEFAULT_CARDS_DB_PATH),
+        activeCards: await getDataFileStatus(paths.cardsPath),
         cards: await getDataFileStatus(paths.cardsPath),
         lflist: await getDataFileStatus(paths.lflistPath),
         strings: await getDataFileStatus(paths.stringsPath),
@@ -486,6 +167,7 @@ export async function readBanlistContext(options = {}) {
   const paths = getYgoproDataPaths(options);
   const banlists = await loadBanlists(paths.lflistPath);
   const selected = selectBanlist(banlists, readString(options.listName), options.listIndex);
+  if (!selected) return { ok: false, code: 'BANLIST_NOT_FOUND', error: 'No matching banlist was found.' };
   let queryId = readPositiveInteger(options.id ?? options.cardId);
   let queryName = readString(options.cardName ?? options.name);
   if (!queryId && queryName) {
@@ -517,7 +199,7 @@ export async function getBanStatusForCard(card, options = {}) {
   const banlists = await loadBanlists(paths.lflistPath).catch(() => []);
   if (banlists.length === 0) return null;
   const selected = selectBanlist(banlists, readString(options.listName), options.listIndex);
-  return getBanStatusById(id, selected, paths.lflistPath, readString(card?.name));
+  return selected ? getBanStatusById(id, selected, paths.lflistPath, readString(card?.name)) : null;
 }
 
 export function getBanStatusForCardSync(card, options = {}) {
@@ -529,7 +211,7 @@ export function getBanStatusForCardSync(card, options = {}) {
     const banlists = parseLflist(text);
     if (banlists.length === 0) return null;
     const selected = selectBanlist(banlists, readString(options.listName), options.listIndex);
-    return getBanStatusById(id, selected, paths.lflistPath, readString(card?.name));
+    return selected ? getBanStatusById(id, selected, paths.lflistPath, readString(card?.name)) : null;
   } catch {
     return null;
   }
@@ -605,7 +287,7 @@ export function parseLflist(text) {
   return banlists;
 }
 
-async function verifyUpdatedData(paths, online = {}) {
+async function verifyUpdatedData(paths) {
   let cardsOk = false;
   let cardsError = null;
   let databaseCardCount = 0;
@@ -626,7 +308,7 @@ async function verifyUpdatedData(paths, online = {}) {
   }
 
   const banlists = await loadBanlists(paths.lflistPath).catch(() => []);
-  const currentBanlist = banlists[0] ?? null;
+  const currentBanlist = selectBanlist(banlists);
   const banlistOk = Boolean(currentBanlist && currentBanlist.entries.size > 0);
 
   const scriptCoverage = await verifyDatabaseScriptCoverage(paths).catch((error) => ({
@@ -636,21 +318,19 @@ async function verifyUpdatedData(paths, online = {}) {
     missingCount: null,
     missing: [],
   }));
-  const scriptsOk = !online.scripts || online.scripts.ok === true;
-  const prereleaseOk = !online.prerelease || online.prerelease.ok === true;
   return {
-    ok: cardsOk && banlistOk && scriptsOk && prereleaseOk,
+    ok: cardsOk && banlistOk,
     cardsDatabaseReadable: cardsOk,
     cardsDatabaseError: cardsError,
     databaseCardCount,
     prereleaseReleaseCardCount,
     prereleaseUpdateCardCount,
     currentBanlist: currentBanlist ? summarizeBanlist(currentBanlist, paths.lflistPath) : null,
-    onlineScripts: online.scripts ?? null,
-    onlinePrerelease: online.prerelease ?? null,
+    onlineScripts: null,
+    onlinePrerelease: null,
     databaseScriptCoverage: scriptCoverage,
     scriptCoverageBlocksUpdate: false,
-    idMigrations: online.idMigrations ?? [],
+    idMigrations: [],
     expectedChecks: {
       banlistReadable: banlistOk,
       allRequiredCardScriptsAvailable: scriptCoverage.ok,
@@ -699,63 +379,6 @@ async function readLayeredScriptNames(paths) {
     }
   }
   return names;
-}
-
-async function downloadDataFile(url, targetPath, options) {
-  const bytes = await downloadBytes(url, options);
-  await writeDataFile(targetPath, bytes);
-  return {
-    url,
-    path: targetPath,
-    ok: true,
-    bytes: bytes.length,
-    sha256: sha256(bytes),
-  };
-}
-
-async function fetchWithRetry(url, options, readResponse) {
-  const timeoutMs = normalizeTimeout(options.timeoutMs);
-  const retryCount = normalizeRetryCount(options.retryCount);
-  const fetchImpl = options.fetchImpl ?? fetch;
-  let lastError = null;
-  for (let attempt = 0; attempt <= retryCount; attempt += 1) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const response = await fetchImpl(url, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'YGOagentskill-card-updater' },
-      });
-      if (!response.ok) {
-        const error = new Error(`HTTP ${response.status} ${response.statusText}`.trim());
-        error.retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-        throw error;
-      }
-      return await readResponse(response);
-    } catch (error) {
-      lastError = error;
-      if (error?.retryable === false || attempt >= retryCount) break;
-      await delay(Math.min(5000, 750 * (2 ** attempt)));
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-  throw new Error(`Request failed for ${url} after ${retryCount + 1} attempt(s): ${lastError instanceof Error ? lastError.message : String(lastError)}`);
-}
-
-function delay(milliseconds) {
-  return new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds));
-}
-
-async function writeDataFile(targetPath, bytes) {
-  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  await mkdir(dirname(targetPath), { recursive: true });
-  try {
-    await writeFile(tempPath, bytes);
-    await rename(tempPath, targetPath);
-  } finally {
-    await rm(tempPath, { force: true }).catch(() => {});
-  }
 }
 
 async function getDataFileStatus(path) {
@@ -884,12 +507,17 @@ function summarizeBanlist(banlist, sourcePath) {
 
 function selectBanlist(banlists, listName, listIndex) {
   if (listName) {
-    const match = banlists.find((banlist) => banlist.name === listName);
-    if (match) return match;
+    const name = normalizeBanlistName(listName);
+    return banlists.find(banlist => normalizeBanlistName(banlist.name) === name) ?? null;
   }
-  const index = Math.trunc(Number(listIndex));
-  if (Number.isSafeInteger(index) && index >= 0 && index < banlists.length) return banlists[index];
-  return banlists[0];
+  if (listIndex != null) return banlists[Number(listIndex)] ?? null;
+  const ocg = banlists
+    .map(list => {
+      const date = /^(?:ocg )?(20\d{2})[.\/-](\d{1,2})(?:[.\/-](\d{1,2}))?(?: ocg)?$/.exec(normalizeBanlistName(list.name));
+      return { list, date: date ? Number(date[1]) * 10000 + Number(date[2]) * 100 + Number(date[3] ?? 0) : 0 };
+    })
+    .sort((a, b) => b.date - a.date);
+  return ocg[0]?.list ?? banlists[0] ?? null;
 }
 
 function getBanStatusById(id, banlist, sourcePath, fallbackName = null) {
@@ -935,59 +563,13 @@ function hashBanlistEntry(hash, id, quantity) {
   return next >>> 0;
 }
 
-function normalizeCardQuery(value) {
-  const text = readString(value);
-  if (!text) return null;
-  return text.toLowerCase().replace(/[\s_\-·・.：:]+/g, '');
-}
-
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
-}
-
-function normalizeTimeout(value) {
-  const timeout = Math.trunc(Number(value ?? DEFAULT_TIMEOUT_MS));
-  return Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS;
-}
-
-function normalizeRetryCount(value) {
-  const retries = Math.trunc(Number(value ?? DEFAULT_NETWORK_RETRY_COUNT));
-  return Number.isFinite(retries) && retries >= 0 ? Math.min(retries, 5) : DEFAULT_NETWORK_RETRY_COUNT;
-}
-
-function normalizeConcurrency(value, fallback) {
-  const concurrency = Math.trunc(Number(value ?? fallback));
-  return Number.isSafeInteger(concurrency) && concurrency > 0 ? Math.min(concurrency, 32) : fallback;
-}
-
-async function mapWithConcurrency(values, concurrency, worker) {
-  const results = new Array(values.length);
-  let nextIndex = 0;
-  const workers = Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-    while (nextIndex < values.length) {
-      const index = nextIndex;
-      nextIndex += 1;
-      results[index] = await worker(values[index], index);
-    }
-  });
-  await Promise.all(workers);
-  return results;
-}
-
-function reportRefreshProgress(options, startedAt, phase, message) {
-  const progress = { phase, message, elapsedMs: Date.now() - startedAt };
-  if (typeof options.onProgress === 'function') options.onProgress(progress);
-  if (options.progress === true) console.error(`[YGO data refresh] ${message} (${progress.elapsedMs} ms)`);
 }
 
 function readPositiveInteger(value) {
   const number = Math.trunc(Number(value));
   return Number.isSafeInteger(number) && number > 0 ? number : null;
-}
-
-function normalizeCardIdList(value) {
-  const values = Array.isArray(value) ? value : value === undefined ? [] : [value];
-  return [...new Set(values.map(readPositiveInteger).filter((id) => id !== null))];
 }
 
 function readString(value) {

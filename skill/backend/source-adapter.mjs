@@ -1,9 +1,10 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { resolveSkillConfig } from './config.mjs';
-import { createPortableSession } from './session.mjs';
+import { beginDuelGeneration, createPortableSession, recordDuelAdvance, withSessionOperation } from './session.mjs';
 import {
   analyzeDeck,
   parseDeckInput,
@@ -23,6 +24,7 @@ import {
   launchYgoPro2Client,
   sendYgoPro2Chat,
   syncBundledClientCardData,
+  validateYgoPro2Launch,
   waitForYgoPro2HostEvent,
 } from './ygopro2-duel.mjs';
 
@@ -39,6 +41,50 @@ const CORE_MODULES = Object.freeze({
   runnerFactory: 'src/runner/factory.js',
   yrpRouteEngine: 'src/replay/yrp-route-engine.js',
 });
+
+const resourceQueues = new Map();
+const resourceVersions = new Map();
+const activeScriptViews = new Set();
+const SESSION_OPERATIONS = new Set([
+  'resetGame', 'hostYgoPro2Match', 'closeYgoPro2Match', 'executeAction', 'simulateActions',
+  'saveCheckpoint', 'restoreCheckpoint', 'deleteCheckpoint', 'setSessionDeck', 'editSessionDeck', 'setFixedOpening',
+  'getCurrentState', 'listActions', 'saveReplayYrp', 'saveRouteFile',
+]);
+const RESOURCE_OPERATIONS = new Set([
+  'resetGame', 'hostYgoPro2Match', 'refreshCardDataSources', 'inspectCardDataSources',
+  'searchCards', 'getCardEffect', 'getBanlistContext', 'saveRouteFile', 'parseYrpRoute', 'buildComboAdaptationContext',
+  'setSessionDeck', 'getSessionDeck', 'editSessionDeck', 'setFixedOpening', 'checkDeckCards', 'exportSessionDeck',
+]);
+
+function withResourceOperation(config, operation) {
+  const key = normalizePathForComparison(config.resourceRoot);
+  const task = (resourceQueues.get(key) ?? Promise.resolve()).then(operation);
+  const tail = task.catch(() => {});
+  resourceQueues.set(key, tail);
+  return task.finally(() => {
+    if (resourceQueues.get(key) === tail) resourceQueues.delete(key);
+  });
+}
+
+function createScriptView(dirs) {
+  const originals = new Map();
+  const view = { dirs, originals };
+  activeScriptViews.add(view);
+  return {
+    read(path) {
+      if (originals.has(path)) return originals.get(path);
+      try { return readFileSync(path); }
+      catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error; }
+    },
+    close: () => activeScriptViews.delete(view),
+  };
+}
+
+function preserveLiveScript(path, bytes) {
+  for (const { dirs, originals } of activeScriptViews) {
+    if (!originals.has(path) && dirs.some(dir => isInsideDirectory(path, dir))) originals.set(path, bytes);
+  }
+}
 
 const CURRENT_DUEL_RULE = 5;
 const CURRENT_DUEL_OPTIONS = CURRENT_DUEL_RULE << 16;
@@ -126,7 +172,16 @@ export function createSourceAdapter(configInput = {}) {
         };
       }
       try {
-        const validation = validateToolInput(name, asRecord(input));
+        const resetOpening = name === 'resetGame' ? {
+          fixedOpening: input.fixedOpening,
+          clearFixedOpening: input.clearFixedOpening === true,
+        } : {};
+        const validationInput = { ...asRecord(input) };
+        if (name === 'resetGame') {
+          delete validationInput.fixedOpening;
+          delete validationInput.clearFixedOpening;
+        }
+        const validation = validateToolInput(name, validationInput);
         if (!validation.ok) {
           const details = validation.errors.map((entry) => `${entry.path}: ${entry.message}`).join(' ');
           return {
@@ -136,26 +191,33 @@ export function createSourceAdapter(configInput = {}) {
             data: { errors: validation.errors },
           };
         }
-        const preparedContext = prepareContext(context, config);
-        if (SESSION_MIGRATION_TOOL_NAMES.has(name)) await migrateLegacySession(preparedContext, config, moduleCache);
-        let preparedInput = injectInputDefaults(name, input, config);
-        if (name === 'resetGame') preparedInput = await migrateExplicitResetInput(preparedInput, config, moduleCache);
-        if (name === 'resetGame' || name === 'hostYgoPro2Match') resetExistingExternalRunner(preparedContext);
-        if (RUNNER_TOOL_NAMES.has(name) || name === 'hostYgoPro2Match') {
-          await ensurePreparedRunner(preparedContext, config, moduleCache, preparedInput);
-        }
-        if (name === 'resetGame') {
-          preparedInput = injectSessionResetDefaults(preparedContext, preparedInput);
-        }
-        const result = await tool.execute(preparedContext, preparedInput);
-        if (result?.ok && ['setSessionDeck', 'getSessionDeck', 'editSessionDeck', 'learnDeckSkill', 'getCurrentState', 'listActions'].includes(name)) {
-          const deckSkills = result.data?.context?.deckSkills ?? await refreshActiveDeckSkills({
-            session: preparedContext.session, deckSkillDir: config.deckSkillDir, skillRoot: config.skillRoot,
-          });
-          result.data = { ...asRecord(result.data), context: { ...asRecord(result.data?.context), deckSkills } };
-          if ('activeDeckSkills' in result.data) result.data.activeDeckSkills = summarizeDeckSkills(deckSkills.skills);
-        }
-        return result;
+        const session = resolveSession(context) ?? createYgoSession({ config });
+        const run = async () => {
+          if (session.closing) return { ok: false, code: 'SESSION_CLOSING', error: 'The engine session is closing.' };
+          const preparedContext = prepareContext({ ...context, session }, config);
+          if (SESSION_MIGRATION_TOOL_NAMES.has(name) && !RUNNER_TOOL_NAMES.has(name)) {
+            await migrateLegacySession(preparedContext, config, moduleCache);
+          }
+          const preparedInput = injectInputDefaults(name, { ...validationInput, ...resetOpening }, config);
+          if (RUNNER_TOOL_NAMES.has(name) && name !== 'resetGame' && !resolveRunner(preparedContext)) {
+            await withResourceOperation(config, async () => {
+              await migrateLegacySession(preparedContext, config, moduleCache);
+              await ensurePreparedRunner(preparedContext, config, moduleCache, preparedInput);
+            });
+          }
+          const result = await tool.execute(preparedContext, preparedInput);
+          if (result?.ok && ['setSessionDeck', 'getSessionDeck', 'editSessionDeck', 'learnDeckSkill', 'getCurrentState', 'listActions'].includes(name)) {
+            const deckSkills = result.data?.context?.deckSkills ?? await refreshActiveDeckSkills({
+              session, deckSkillDir: config.deckSkillDir, skillRoot: config.skillRoot,
+            });
+            result.data = { ...asRecord(result.data), context: { ...asRecord(result.data?.context), deckSkills } };
+            if ('activeDeckSkills' in result.data) result.data.activeDeckSkills = summarizeDeckSkills(deckSkills.skills);
+          }
+          return result;
+        };
+        const runWithResources = () => RESOURCE_OPERATIONS.has(name) ? withResourceOperation(config, run) : run();
+        const serialized = SESSION_OPERATIONS.has(name) && !(name === 'executeAction' && isYgoPro2DuelRunner(session.runner));
+        return await (serialized ? withSessionOperation(session, runWithResources) : runWithResources());
       } catch (error) {
         return {
           ok: false,
@@ -166,11 +228,19 @@ export function createSourceAdapter(configInput = {}) {
       }
     },
     createSession: (initial = {}) => createYgoSession({ ...initial, config }),
-    createRunner: (options = {}) => createConfiguredRunner(config, moduleCache, options),
+    createRunner: (options = {}) => withResourceOperation(config, () => createConfiguredRunner(config, moduleCache, options)),
     ensureRunner: async (context = {}, options = {}) => {
       const preparedContext = prepareContext(context, config);
-      await ensurePreparedRunner(preparedContext, config, moduleCache, options);
-      return preparedContext.session.runner;
+      const { session } = preparedContext;
+      return withSessionOperation(session, () => withResourceOperation(config, async () => {
+        if (session.closing) throw new Error('The engine session is closing.');
+        const scoped = { ...preparedContext, runner: session.runner ?? preparedContext.runner };
+        if (!resolveRunner(scoped)) {
+          await migrateLegacySession(scoped, config, moduleCache);
+          await ensurePreparedRunner(scoped, config, moduleCache, options);
+        }
+        return session.runner;
+      }));
     },
     loadModule: (key) => loadCoreModule(config, moduleCache, key),
   };
@@ -182,6 +252,7 @@ export function createYgoSession(initial = {}) {
     messages: initial.messages,
     runner: initial.runner,
   });
+  if (session.runner) beginDuelGeneration(session, session.runner);
   session.config = initial.config ?? {};
   return session;
 }
@@ -191,24 +262,27 @@ export function listCoreTools() {
 }
 
 function normalizeConfig(configInput) {
-  const envConfig = resolveSkillConfig(configInput.env ?? process.env);
-  const merged = { ...envConfig, ...configInput };
-  const runtimeRoot = resolve(merged.runtimeRoot);
-  const resourceRoot = resolve(merged.resourceRoot);
-  const prereleaseDir = resolve(merged.prereleaseDir ?? resolve(resourceRoot, 'lib', 'prerelease'));
-  const cardsDbPath = resolve(merged.cardsDbPath);
-  const scriptsDir = resolve(merged.scriptsDir);
-  const prereleaseReleaseDbPath = resolve(merged.prereleaseReleaseDbPath ?? resolve(prereleaseDir, 'test-release.cdb'));
-  const prereleaseUpdateDbPath = resolve(merged.prereleaseUpdateDbPath ?? resolve(prereleaseDir, 'test-update.cdb'));
-  const prereleaseScriptsDir = resolve(merged.prereleaseScriptsDir ?? resolve(prereleaseDir, 'script'));
+  const env = configInput.env ?? process.env;
+  const merged = { ...resolveSkillConfig(env), ...configInput };
+  const runtimeRoot = resolve(configInput.runtimeRoot ?? env.YGO_RUNTIME_ROOT ?? resolve(merged.skillRoot, 'runtime'));
+  const resourceRoot = resolve(configInput.resourceRoot ?? env.YGO_RESOURCE_ROOT ??
+    configInput.resourcesRoot ?? env.YGO_RESOURCES_ROOT ?? resolve(merged.skillRoot, 'resources'));
+  const lib = resolve(resourceRoot, 'lib');
+  const prereleaseDir = resolve(configInput.prereleaseDir ?? env.YGO_PRERELEASE_DIR ?? resolve(lib, 'prerelease'));
+  const configuredDbPaths = configInput.cardsDbPaths ?? (env.YGO_CARDS_DBS ? merged.cardsDbPaths : null);
+  const cardsDbPath = resolve(configInput.cardsDbPath ?? env.YGO_CARDS_DB ?? configuredDbPaths?.at(-1) ?? resolve(lib, 'cards.cdb'));
+  const scriptsDir = resolve(configInput.scriptsDir ?? env.YGO_SCRIPTS_DIR ?? resolve(lib, 'ygopro-scripts'));
+  const prereleaseReleaseDbPath = resolve(configInput.prereleaseReleaseDbPath ?? env.YGO_PRERELEASE_RELEASE_DB ?? resolve(prereleaseDir, 'test-release.cdb'));
+  const prereleaseUpdateDbPath = resolve(configInput.prereleaseUpdateDbPath ?? env.YGO_PRERELEASE_UPDATE_DB ?? resolve(prereleaseDir, 'test-update.cdb'));
+  const prereleaseScriptsDir = resolve(configInput.prereleaseScriptsDir ?? env.YGO_PRERELEASE_SCRIPTS_DIR ?? resolve(prereleaseDir, 'script'));
   return {
     ...merged,
     runtimeRoot,
     resourceRoot,
     cardsDbPath,
-    cardsDbPaths: normalizePathList(configInput.cardsDbPaths ?? merged.cardsDbPaths ?? [prereleaseUpdateDbPath, prereleaseReleaseDbPath, cardsDbPath]),
+    cardsDbPaths: normalizePathList(configuredDbPaths ?? [prereleaseUpdateDbPath, prereleaseReleaseDbPath, cardsDbPath]),
     scriptsDir,
-    scriptDirs: normalizePathList(configInput.scriptDirs ?? merged.scriptDirs ?? [prereleaseScriptsDir, scriptsDir]),
+    scriptDirs: normalizePathList(configInput.scriptDirs ?? (env.YGO_SCRIPT_DIRS ? merged.scriptDirs : [prereleaseScriptsDir, scriptsDir])),
     prereleaseDir,
     prereleaseReleaseDbPath,
     prereleaseUpdateDbPath,
@@ -218,8 +292,8 @@ function normalizeConfig(configInput) {
     routeDir: resolve(merged.routeDir),
     deckDir: resolve(merged.deckDir),
     deckSkillDir: resolve(merged.deckSkillDir),
-    deckPath: resolve(merged.deckPath),
-    idMigrationsPath: resolve(merged.idMigrationsPath),
+    deckPath: resolve(configInput.deckPath ?? env.YGO_DECK_PATH ?? resolve(resourceRoot, 'lib', 'slm.ydk')),
+    idMigrationsPath: resolve(configInput.idMigrationsPath ?? env.YGO_ID_MIGRATIONS ?? resolve(resourceRoot, 'lib', 'id-migrations.json')),
     allowNetworkUpdate: Boolean(merged.allowNetworkUpdate),
   };
 }
@@ -274,7 +348,7 @@ async function executeCoreTool(name, config, moduleCache, context, input) {
       const runner = resolveRunner(context);
       if (!isYgoPro2DuelRunner(runner)) return { ok: true, data: { closed: false, reason: 'No YGOPro2 match is running.' } };
       const status = runner.getBridgeStatus();
-      resetExistingExternalRunner(context);
+      await resetExistingExternalRunner(context);
       return { ok: true, data: { closed: true, terminalResult: status.terminalResult, room: status.room } };
     }
     case 'refreshCardDataSources':
@@ -285,11 +359,7 @@ async function executeCoreTool(name, config, moduleCache, context, input) {
           error: 'refreshCardDataSources requires YGO_ALLOW_NETWORK_UPDATE=1 or input.allowNetworkUpdate=true.',
         };
       }
-      return executeDataTool(name, config, moduleCache, {
-        dataDir: config.cacheDir,
-        activeDataDir: config.resourceRoot ? resolve(config.resourceRoot, 'lib') : undefined,
-        ...asRecord(input),
-      });
+      return executeDataTool(name, config, moduleCache, input);
     case 'setSessionDeck':
       return setSessionDeck(context, input, config, moduleCache);
     case 'getSessionDeck':
@@ -305,15 +375,21 @@ async function executeCoreTool(name, config, moduleCache, context, input) {
     case 'resetGame':
       return readString(input.duelBackend)?.toLowerCase() === 'ygopro2'
         ? resetYgoPro2Game(config, moduleCache, context, input)
-        : executeNamedExport(config, moduleCache, 'actionTools', 'resetGame', context, input);
+        : resetEmbeddedGame(config, moduleCache, context, input);
     case 'getCurrentState':
     case 'listActions':
       return executeNamedExport(config, moduleCache, 'stateTools', name, context, input);
     case 'executeAction':
       return executeActionWithAutomaticCheckpoint(config, moduleCache, context, input);
-    case 'simulateActions':
-      if (isYgoPro2DuelRunner(resolveRunner(context))) return unsupportedExternalDuelTool(name);
-      return executeNamedExport(config, moduleCache, 'actionTools', name, context, input);
+    case 'simulateActions': {
+      const runner = resolveRunner(context);
+      if (isYgoPro2DuelRunner(runner)) return unsupportedExternalDuelTool(name);
+      if (runner.requiresReset) return requiresDuelReset();
+      const result = await executeNamedExport(config, moduleCache, 'actionTools', name, context, input);
+      if (result.restoreError) runner.requiresReset = true;
+      recordDuelAdvance(context.session, result, true);
+      return result;
+    }
     case 'saveCheckpoint':
     case 'restoreCheckpoint':
     case 'listCheckpoints':
@@ -342,58 +418,138 @@ async function executeCoreTool(name, config, moduleCache, context, input) {
 
 async function executeActionWithAutomaticCheckpoint(config, moduleCache, context, input) {
   const runner = resolveRunner(context);
+  if (runner.requiresReset) return requiresDuelReset();
+  let result;
   if (isYgoPro2DuelRunner(runner)) {
-    const stateModule = await loadCoreModule(config, moduleCache, 'stateTools');
-    return executeYgoPro2Action(runner, input, stateModule.formatCurrentState);
+    const state = await loadCoreModule(config, moduleCache, 'stateTools');
+    result = await executeYgoPro2Action(runner, input, state.formatCurrentState);
+  } else {
+    const [actions, checkpoints] = await Promise.all([
+      loadCoreModule(config, moduleCache, 'actionTools'),
+      loadCoreModule(config, moduleCache, 'checkpointTools'),
+    ]);
+    result = actions.executeAction(context, input, (state, historyLength, summary) => {
+      const saved = checkpoints.saveAutomaticCheckpoint(context, { state, historyLength, summary });
+      if (!saved.ok) throw new Error(saved.error);
+      return saved.data.checkpoint;
+    });
   }
-  const checkpointModule = await loadCoreModule(config, moduleCache, 'checkpointTools');
-  if (typeof checkpointModule.saveAutomaticCheckpoint !== 'function') {
-    return {
-      ok: false,
-      code: 'AUTOMATIC_CHECKPOINT_UNAVAILABLE',
-      error: 'executeAction refused to mutate the duel because an automatic pre-action checkpoint could not be created.',
-    };
+  if (result.requiresReset) runner.requiresReset = true;
+  if (!runner.hostMode && (!isYgoPro2DuelRunner(runner) || context.session.runner === runner)) recordDuelAdvance(context.session, result);
+  return result;
+}
+
+function requiresDuelReset() {
+  return { ok: false, code: 'DUEL_REQUIRES_RESET', error: 'The duel could not be recovered after a failed action. Reset the duel or restore a checkpoint.' };
+}
+
+async function prepareReset(config, moduleCache, context, input) {
+  const session = context.session;
+  if (input.fixedOpening !== undefined && input.clearFixedOpening) {
+    throwMigrationError('CONFLICTING_FIXED_OPENING', 'fixedOpening and clearFixedOpening cannot be used together.');
   }
-  const saved = await checkpointModule.saveAutomaticCheckpoint(context);
-  if (!saved?.ok) {
-    return {
-      ok: false,
-      code: 'AUTOMATIC_CHECKPOINT_FAILED',
-      error: `executeAction refused to mutate the duel because its automatic checkpoint failed: ${saved?.error ?? 'unknown error'}`,
-      data: saved?.data,
-    };
+  const stagedSession = createYgoSession({ metadata: session.metadata, config });
+  if (input.fixedOpening !== undefined || input.clearFixedOpening) {
+    stagedSession.mergeMetadata({ fixedOpeningCards: [] });
   }
-  const checkpoint = saved.data?.checkpoint;
+  const stagedContext = { session: stagedSession };
+  await migrateLegacySession(stagedContext, config, moduleCache, { validateOpening: false });
+  const prepared = await migrateExplicitResetInput({
+    ...input,
+    ...(input.fixedOpening !== undefined ? { playerOpeningCards: input.fixedOpening } : {}),
+  }, config, moduleCache);
+  const explicitDeck = asDeck(prepared.playerDeck) ?? asDeck(prepared.deck);
+  const currentDeck = readSessionDeck(stagedSession);
+  const activeDeck = readSessionDeck(session, { active: true });
+  if (input.clearFixedOpening) {
+    stagedSession.mergeMetadata({ fixedOpeningCards: [], fixedOpeningOriginal: null, fixedOpeningMigration: null, fixedOpeningUpdatedAt: new Date().toISOString() });
+  } else if (input.fixedOpening !== undefined) {
+    stagedSession.mergeMetadata({
+      fixedOpeningCards: prepared.playerOpeningCards, fixedOpeningOriginal: input.fixedOpening,
+      fixedOpeningMigration: prepared.migration, fixedOpeningUpdatedAt: new Date().toISOString(),
+    });
+  }
+  const targetDeck = explicitDeck ?? currentDeck ?? activeDeck;
+  const inheritedOpening = readFixedOpeningCards(stagedSession);
+  if (explicitDeck && inheritedOpening.length && !checkOpeningAvailability(explicitDeck.main, inheritedOpening).ok) {
+    throwMigrationError('RESET_OPENING_NOT_IN_DECK', 'The saved fixed opening is unavailable in the target main deck; replace or clear it.');
+  }
+  const reset = injectSessionResetDefaults(stagedContext, { ...prepared, playerDeck: targetDeck ?? undefined });
+  for (const [deck, opening] of [
+    [targetDeck, reset.playerOpeningCards ?? reset.openingCards ?? reset.playerOpening?.opening],
+    [asDeck(reset.opponentDeck) ?? asDeck(reset.deck) ?? asDeck(resolveRunner(context)?.opponentDeck), reset.opponentOpeningCards ?? reset.opponentOpening?.opening],
+  ]) {
+    if (!deck || !opening?.length) continue;
+    const availability = checkOpeningAvailability(deck.main, opening);
+    if (!availability.ok) throwMigrationError('RESET_OPENING_NOT_IN_DECK', 'Fixed opening cards are not all available in the target main deck.', availability);
+  }
+  if (explicitDeck) {
+    stagedSession.mergeMetadata({
+      currentDeck: cloneDeck(explicitDeck), currentDeckName: null, currentDeckOriginal: null,
+      currentDeckOriginalYdk: null, currentDeckMigration: prepared.migration ?? null,
+      currentDeckUpdatedAt: new Date().toISOString(),
+    });
+  }
+  return { reset, stagedSession };
+}
+
+async function resetEmbeddedGame(config, moduleCache, context, input) {
+  const { reset, stagedSession } = await prepareReset(config, moduleCache, context, input);
+  const old = resolveRunner(context);
+  const runner = await createConfiguredRunner(config, moduleCache, {
+    ...reset,
+    opponentDeck: reset.opponentDeck ?? asDeck(reset.deck) ?? old?.opponentDeck,
+    drawCount: reset.playerOpening?.opening?.length ||
+      reset.playerOpeningCards?.length || reset.openingCards?.length || reset.opponentOpeningCards?.length ||
+      reset.drawCount || old?.drawCount,
+    seed: reset.seed ?? old?.seed,
+    yrpVersion: reset.yrpVersion ?? old?.yrpVersion,
+  });
+  const actions = await loadCoreModule(config, moduleCache, 'actionTools');
+  const result = actions.describeResetGame(runner, reset);
+  if (!result.ok) {
+    await releaseRunner(runner);
+    return result;
+  }
+  let deckSkills;
   try {
-    const result = await executeNamedExport(config, moduleCache, 'actionTools', 'executeAction', context, input);
-    if (!result?.ok) {
-      if (checkpoint?.id && typeof checkpointModule.deleteCheckpoint === 'function') {
-        await checkpointModule.deleteCheckpoint(context, { id: checkpoint.id });
-      }
-      return result;
-    }
-    return {
-      ...result,
-      data: {
-        ...asRecord(result.data),
-        automaticCheckpoint: checkpoint ?? null,
-      },
-    };
+    deckSkills = await refreshActiveDeckSkills({ session: stagedSession, deckSkillDir: config.deckSkillDir, skillRoot: config.skillRoot });
+    await releaseRunner(old);
   } catch (error) {
-    if (checkpoint?.id && typeof checkpointModule.deleteCheckpoint === 'function') {
-      await checkpointModule.deleteCheckpoint(context, { id: checkpoint.id });
-    }
+    await releaseRunner(runner);
     throw error;
   }
+  commitRunner(context, runner);
+  context.session.mergeMetadata({ ...stagedSession.metadata, duelBackend: null, ygoPro2Bridge: null });
+  result.data.context = { deckSkills };
+  if (input.fixedOpening !== undefined || input.clearFixedOpening) {
+    const fixedOpeningCards = readFixedOpeningCards(stagedSession);
+    result.data.fixedOpening = { action: input.clearFixedOpening ? 'clear' : 'set', fixedOpeningCards, playerOpeningCards: fixedOpeningCards };
+  }
+  return result;
+}
+
+function detachRunner(context) {
+  context.session.runner = null;
+  context.runner = null;
+  context.session.mergeMetadata({ duelBackend: null, ygoPro2Bridge: null });
+  beginDuelGeneration(context.session, null);
+}
+
+function commitRunner(context, runner) {
+  context.session.runner = runner;
+  context.runner = runner;
+  beginDuelGeneration(context.session, runner);
+}
+
+async function releaseRunner(runner) {
+  if (runner?.dispose) await runner.dispose();
+  else await runner?.destroyDuel?.();
 }
 
 async function resetYgoPro2Game(config, moduleCache, context, input) {
   const session = requireSession(context, 'resetGame');
-  const enumerator = resolveRunner(context);
-  if (!enumerator || typeof enumerator.tryBuildDecisionFromMessage !== 'function') {
-    return { ok: false, code: 'YGOPRO2_ENUMERATOR_UNAVAILABLE', error: 'Unable to create the legal-action enumerator required by the YGOPro2 bridge.' };
-  }
-  if (input.playerOpening || input.opponentOpening || input.openingCards || input.playerOpeningCards || input.opponentOpeningCards) {
+  if (input.fixedOpening !== undefined || input.playerOpening || input.opponentOpening || input.openingCards || input.playerOpeningCards || input.opponentOpeningCards) {
     return {
       ok: false,
       code: 'YGOPRO2_FIXED_OPENING_UNSUPPORTED',
@@ -413,7 +569,7 @@ async function resetYgoPro2Game(config, moduleCache, context, input) {
     ...(readString(input.externalPolicyRoot) ? { externalPolicyRoot: input.externalPolicyRoot } : {}),
   }, config.env ?? process.env);
   session.mergeMetadata({ ygoPro2Discovery: discovery.data, ygoPro2DiscoveryUpdatedAt: discovery.data.recordedAt });
-  const installation = discovery.data.selected;
+  const installation = selectInstallation(discovery.data, input.ygoPro2Root);
   const externalPolicyClient = discovery.data.selectedExternalPolicyClient;
   if (!installation?.capabilities?.bridgeLaunchReady || !externalPolicyClient?.verified) {
     return {
@@ -423,26 +579,43 @@ async function resetYgoPro2Game(config, moduleCache, context, input) {
       data: discovery.data,
     };
   }
-  const playerDeck = asDeck(input.playerDeck) ?? asDeck(input.deck) ?? asDeck(enumerator.playerDeck);
-  const opponentDeck = asDeck(input.opponentDeck);
+  const { reset, stagedSession } = await prepareReset(config, moduleCache, context, input);
+  if (reset.playerOpeningCards?.length) return { ok: false, code: 'YGOPRO2_FIXED_OPENING_UNSUPPORTED', error: 'Clear the saved fixed opening before starting a YGOPro2 duel.' };
+  const opponentDeck = asDeck(reset.opponentDeck);
+  const enumerator = await createConfiguredRunner(config, moduleCache, { playerDeck: reset.playerDeck, opponentDeck });
+  const playerDeck = enumerator.playerDeck;
   if (!playerDeck) return { ok: false, code: 'YGOPRO2_PLAYER_DECK_REQUIRED', error: 'YGOPro2 mode requires a playerDeck or loaded session deck.' };
   const opponentAiProfile = readString(input.opponentAiProfile) ?? 'Lucky';
-  try { enumerator.destroyDuel?.(); } catch { }
+  if (typeof enumerator.tryBuildDecisionFromMessage !== 'function') {
+    await releaseRunner(enumerator);
+    return { ok: false, code: 'YGOPRO2_ENUMERATOR_UNAVAILABLE', error: 'Unable to create the legal-action enumerator for the YGOPro2 bridge.' };
+  }
+  const launchOptions = {
+    enumerator,
+    playerDeck,
+    opponentDeck,
+    opponentAiProfile,
+    playerTurnOrder,
+    installation,
+    externalPolicyClient,
+    startupTimeoutMs: input.startupTimeoutMs,
+    decisionTimeoutMs: input.decisionTimeoutMs,
+  };
   try {
-    const runner = await createYgoPro2DuelRunner({
-      enumerator,
-      playerDeck,
-      opponentDeck,
-      opponentAiProfile,
-      playerTurnOrder,
-      installation,
-      externalPolicyClient,
-      startupTimeoutMs: input.startupTimeoutMs,
-      decisionTimeoutMs: input.decisionTimeoutMs,
-    });
-    session.runner = runner;
-    context.runner = runner;
-    session.mergeMetadata({ duelBackend: runner.duelBackend, opponentAiProfile, playerTurnOrder, ygoPro2Bridge: runner.getBridgeStatus() });
+    await refreshActiveDeckSkills({ session: stagedSession, deckSkillDir: config.deckSkillDir, skillRoot: config.skillRoot });
+    await validateYgoPro2Launch(launchOptions, resolveRunner(context));
+    await releaseRunner(resolveRunner(context));
+  } catch (error) {
+    await releaseRunner(enumerator);
+    return { ok: false, code: 'YGOPRO2_LAUNCH_PRECHECK_FAILED', error: formatError(error) };
+  }
+  detachRunner(context);
+  enumerator.destroyDuel?.();
+  try {
+    const runner = await createYgoPro2DuelRunner(launchOptions);
+    runner.resourceVersion = enumerator.resourceVersion;
+    commitRunner(context, runner);
+    session.mergeMetadata({ ...stagedSession.metadata, duelBackend: runner.duelBackend, opponentAiProfile, playerTurnOrder, ygoPro2Bridge: runner.getBridgeStatus() });
     const stateModule = await loadCoreModule(config, moduleCache, 'stateTools');
     const state = stateModule.getCurrentState(runner, { graveyardLimit: input.graveyardLimit });
     const actions = stateModule.listActions(runner, { limit: 100 });
@@ -478,8 +651,8 @@ async function resetYgoPro2Game(config, moduleCache, context, input) {
       },
     };
   } catch (error) {
-    session.runner = null;
-    context.runner = null;
+    await releaseRunner(resolveRunner(context));
+    if (resolveRunner(context)) detachRunner(context);
     return {
       ok: false,
       code: 'YGOPRO2_BRIDGE_START_FAILED',
@@ -493,10 +666,6 @@ async function resetYgoPro2Game(config, moduleCache, context, input) {
 // plays the other seat through the external-policy WindBot.
 async function hostYgoPro2Match(config, moduleCache, context, input) {
   const session = requireSession(context, 'hostYgoPro2Match');
-  const enumerator = resolveRunner(context);
-  if (!enumerator || typeof enumerator.tryBuildDecisionFromMessage !== 'function') {
-    return { ok: false, code: 'YGOPRO2_ENUMERATOR_UNAVAILABLE', error: 'Unable to create the legal-action enumerator required by the YGOPro2 bridge.' };
-  }
   // The server and card data come from the plugin. The client is the bundled
   // one (integrated release) unless the caller names a YGOPro2 root; only the
   // external release searches the machine for an installed YGOPro2.
@@ -508,9 +677,12 @@ async function hostYgoPro2Match(config, moduleCache, context, input) {
     ...(readString(input.externalPolicyRoot) ? { externalPolicyRoot: input.externalPolicyRoot } : {}),
   }, bundledClient ? {} : config.env ?? process.env);
   session.mergeMetadata({ ygoPro2Discovery: discovery.data, ygoPro2DiscoveryUpdatedAt: discovery.data.recordedAt });
-  const installation = discovery.data.selected ?? null;
+  const installation = selectInstallation(discovery.data, explicitRoot);
   const clientExecutable = bundledClient ?? installation?.paths?.clientExecutable ?? null;
   const externalPolicyClient = discovery.data.selectedExternalPolicyClient;
+  if (explicitRoot && input.launchClient !== false && !clientExecutable) {
+    return { ok: false, code: 'YGOPRO2_CLIENT_NOT_FOUND', error: 'No YGOPro2 client was found in the requested installation.' };
+  }
   if (!externalPolicyClient?.verified) {
     return {
       ok: false,
@@ -519,32 +691,51 @@ async function hostYgoPro2Match(config, moduleCache, context, input) {
       data: discovery.data,
     };
   }
-  const playerDeck = asDeck(input.deck) ?? readSessionDeck(session) ?? asDeck(enumerator.playerDeck);
+  const enumerator = await createConfiguredRunner(config, moduleCache, {
+    playerDeck: asDeck(input.deck) ?? readSessionDeck(session) ?? asDeck(resolveRunner(context)?.playerDeck),
+  });
+  const playerDeck = enumerator.playerDeck;
   if (!playerDeck) return { ok: false, code: 'YGOPRO2_PLAYER_DECK_REQUIRED', error: 'Hosting requires a deck argument or a loaded session deck.' };
-  try { enumerator.destroyDuel?.(); } catch { }
+  if (typeof enumerator.tryBuildDecisionFromMessage !== 'function') {
+    await releaseRunner(enumerator);
+    return { ok: false, code: 'YGOPRO2_ENUMERATOR_UNAVAILABLE', error: 'Unable to create the legal-action enumerator for the YGOPro2 bridge.' };
+  }
+  const launchOptions = {
+    mode: 'host',
+    onActionCommitted: executedAction => recordDuelAdvance(session, { ok: true, data: { executedAction } }),
+    enumerator,
+    playerDeck,
+    playerTurnOrder: readString(input.modelTurnOrder),
+    hostPort: input.port,
+    bindAddress: input.bindAddress,
+    botName: input.botName,
+    installation,
+    externalPolicyClient,
+    cardData: {
+      cardsDbPath: config.cardsDbPath,
+      scriptsDir: config.scriptsDir,
+      prereleaseReleaseDbPath: config.prereleaseReleaseDbPath,
+      prereleaseUpdateDbPath: config.prereleaseUpdateDbPath,
+      prereleaseScriptsDir: config.prereleaseScriptsDir,
+      lflistPath: resolve(config.resourceRoot, 'lib', 'lflist.conf'),
+      stringsPath: resolve(config.resourceRoot, 'lib', 'strings.conf'),
+      prereleaseStringsPath: resolve(config.prereleaseDir, 'test-strings.conf'),
+    },
+    startupTimeoutMs: input.startupTimeoutMs,
+  };
   try {
-    const runner = await createYgoPro2DuelRunner({
-      mode: 'host',
-      enumerator,
-      playerDeck,
-      playerTurnOrder: readString(input.modelTurnOrder),
-      hostPort: input.port,
-      bindAddress: input.bindAddress,
-      botName: input.botName,
-      installation,
-      externalPolicyClient,
-      cardData: {
-        cardsDbPath: config.cardsDbPath,
-        scriptsDir: config.scriptsDir,
-        prereleaseReleaseDbPath: config.prereleaseReleaseDbPath,
-        prereleaseUpdateDbPath: config.prereleaseUpdateDbPath,
-        prereleaseScriptsDir: config.prereleaseScriptsDir,
-        lflistPath: resolve(config.resourceRoot, 'lib', 'lflist.conf'),
-      },
-      startupTimeoutMs: input.startupTimeoutMs,
-    });
-    session.runner = runner;
-    context.runner = runner;
+    await validateYgoPro2Launch(launchOptions, resolveRunner(context));
+    await releaseRunner(resolveRunner(context));
+  } catch (error) {
+    await releaseRunner(enumerator);
+    return { ok: false, code: 'YGOPRO2_LAUNCH_PRECHECK_FAILED', error: formatError(error) };
+  }
+  detachRunner(context);
+  enumerator.destroyDuel?.();
+  try {
+    const runner = await createYgoPro2DuelRunner(launchOptions);
+    runner.resourceVersion = enumerator.resourceVersion;
+    commitRunner(context, runner);
     if (input.launchClient !== false) {
       try {
         const synced = bundledClient ? await syncBundledClientCardData(bundledClient, runner.cardData) : [];
@@ -572,8 +763,8 @@ async function hostYgoPro2Match(config, moduleCache, context, input) {
       },
     };
   } catch (error) {
-    session.runner = null;
-    context.runner = null;
+    await releaseRunner(resolveRunner(context));
+    if (resolveRunner(context)) detachRunner(context);
     return {
       ok: false,
       code: 'YGOPRO2_HOST_START_FAILED',
@@ -583,13 +774,17 @@ async function hostYgoPro2Match(config, moduleCache, context, input) {
   }
 }
 
-function resetExistingExternalRunner(context) {
+function selectInstallation(discovery, root) {
+  if (!root) return discovery.selected;
+  const target = normalizePathForComparison(root);
+  return discovery.installations.find(candidate => normalizePathForComparison(candidate.root) === target) ?? null;
+}
+
+async function resetExistingExternalRunner(context) {
   const runner = resolveRunner(context);
   if (!isYgoPro2DuelRunner(runner)) return;
-  runner.destroyDuel?.();
-  const session = resolveSession(context);
-  if (session) session.runner = null;
-  if (context && typeof context === 'object') context.runner = null;
+  await releaseRunner(runner);
+  detachRunner(context);
 }
 
 function unsupportedExternalDuelTool(name) {
@@ -607,24 +802,21 @@ async function createConfiguredRunner(config, moduleCache, options = {}) {
     throw new Error('runnerFactory.createRealRunner is not available.');
   }
 
-  const session = resolveSession(options);
-  if (session) await migrateLegacySession({ session }, config, moduleCache);
   const migratedOptions = await migrateRunnerOptions(options, config, moduleCache);
   const runnerOptions = buildRunnerOptions(config, migratedOptions);
-  const originalLog = console.log;
-  const originalInfo = console.info;
-  const originalCwd = process.cwd();
+  const scriptView = createScriptView(runnerOptions.scriptDirs);
   try {
-    if (options.showRunnerLogs !== true) {
-      console.log = () => {};
-      console.info = () => {};
-    }
-    process.chdir(config.runtimeRoot);
-    return await fn(runnerOptions);
-  } finally {
-    process.chdir(originalCwd);
-    console.log = originalLog;
-    console.info = originalInfo;
+    const runner = await fn({ ...runnerOptions, readScriptFile: scriptView.read });
+    runner.resourceVersion = resourceVersions.get(normalizePathForComparison(config.resourceRoot)) ?? 0;
+    const dispose = runner.dispose?.bind(runner) ?? runner.destroyDuel?.bind(runner);
+    runner.dispose = () => {
+      scriptView.close();
+      return dispose?.();
+    };
+    return runner;
+  } catch (error) {
+    scriptView.close();
+    throw error;
   }
 }
 
@@ -735,8 +927,7 @@ async function ensurePreparedRunner(context, config, moduleCache, input = {}) {
     ...asRecord(input),
     session,
   });
-  session.runner = runner;
-  context.runner = runner;
+  commitRunner(context, runner);
 }
 
 function buildRunnerOptions(config, options = {}) {
@@ -745,23 +936,25 @@ function buildRunnerOptions(config, options = {}) {
   const currentDeck = readSessionDeck(session);
   const fixedOpening = readFixedOpeningCards(session);
   const playerDeck = asDeck(record.playerDeck) ?? asDeck(record.deck) ?? currentDeck ?? undefined;
-  const opponentDeck = asDeck(record.opponentDeck) ?? undefined;
+  const opponentDeck = asDeck(record.opponentDeck) ?? asDeck(record.deck) ?? undefined;
   const explicitPlayerOpeningCards = readArray(record.playerOpeningCards).length > 0
     ? readArray(record.playerOpeningCards)
     : readArray(record.openingCards);
   const explicitOpponentOpeningCards = readArray(record.opponentOpeningCards);
+  const playerOpening = explicitPlayerOpeningCards.length > 0 ? explicitPlayerOpeningCards : fixedOpening;
   return {
-    deck: readString(record.deckPath) ?? readString(record.deck) ?? config.deckPath,
-    cardsDb: readString(record.cardsDbPath) ?? readString(record.cardsDb) ?? config.cardsDbPath,
+    deck: resolve(readString(record.deckPath) ?? readString(record.deck) ?? config.deckPath),
+    logger: record.logger ?? (record.showRunnerLogs === true ? console : null),
+    cardsDb: resolve(readString(record.cardsDbPath) ?? readString(record.cardsDb) ?? config.cardsDbPath),
     cardsDbs: normalizePathList(record.cardsDbPaths ?? record.cardsDbs ?? config.cardsDbPaths),
-    scriptsDir: readString(record.scriptsDir) ?? config.scriptsDir,
+    scriptsDir: resolve(readString(record.scriptsDir) ?? config.scriptsDir),
     scriptDirs: normalizePathList(record.scriptDirs ?? config.scriptDirs),
     seed: readNumber(record.seed) ?? undefined,
     yrpVersion: readNumber(record.yrpVersion) ?? undefined,
     drawCount: readNumber(record.drawCount) ?? (explicitPlayerOpeningCards.length > 0 ? explicitPlayerOpeningCards.length : fixedOpening.length > 0 ? fixedOpening.length : undefined),
     playerDeck,
     opponentDeck,
-    playerOpening: asOpening(record.playerOpening) ?? buildFixedOpeningState(playerDeck, explicitPlayerOpeningCards.length > 0 ? explicitPlayerOpeningCards : fixedOpening) ?? undefined,
+    playerOpening: asOpening(record.playerOpening) ?? buildFixedOpeningState(playerDeck, playerOpening) ?? undefined,
     opponentOpening: asOpening(record.opponentOpening) ?? buildFixedOpeningState(opponentDeck, explicitOpponentOpeningCards) ?? undefined,
   };
 }
@@ -771,7 +964,7 @@ function buildFixedOpeningState(deck, openingCards) {
   const remain = deck.main.slice();
   for (const id of openingCards) {
     const index = remain.indexOf(id);
-    if (index < 0) return null;
+    if (index < 0) throwMigrationError('RESET_OPENING_NOT_IN_DECK', 'Fixed opening cards are not all available in the target main deck.', { cardId: id });
     remain.splice(index, 1);
   }
   return { opening: openingCards.slice(), remain, label: 'session-fixed-opening' };
@@ -784,13 +977,7 @@ function injectSessionResetDefaults(context, input) {
   const deck = readSessionDeck(session);
   const fixedOpening = readFixedOpeningCards(session);
   const hasExplicitPlayerDeck = Boolean(record.playerDeck || record.deck);
-  const hasExplicitOpening = Boolean(
-    record.playerOpeningCards ||
-    record.openingCards ||
-    record.playerOpening ||
-    record.opponentOpening ||
-    record.opponentOpeningCards,
-  );
+  const hasExplicitOpening = Boolean(record.playerOpeningCards ?? record.openingCards ?? record.playerOpening);
   return {
     ...record,
     ...(!hasExplicitPlayerDeck && deck ? { playerDeck: deck } : {}),
@@ -810,14 +997,26 @@ async function executeNamedExport(config, moduleCache, moduleKey, exportName, co
 }
 
 async function executeDataTool(name, config, moduleCache, input) {
-  const module = name === 'refreshCardDataSources'
-    ? await import(pathToFileURL(resolve(config.runtimeRoot, CORE_MODULES.dataTools)).href + '?refresh=' + Date.now())
-    : await loadCoreModule(config, moduleCache, 'dataTools');
+  const module = await loadCoreModule(config, moduleCache, 'dataTools');
   const fn = name === 'getBanlistContext' ? module.readBanlistContext : module[name];
   if (typeof fn !== 'function') {
     return { ok: false, code: 'MISSING_EXPORT', error: `Data tool export missing: ${name}` };
   }
-  return fn(toDataOptions(input, config));
+  const options = toDataOptions({ ...config.cardDataRefresh, ...input }, config);
+  if (name !== 'refreshCardDataSources') return fn(options);
+  let written = false;
+  try {
+    return await fn({ ...options, onBeforeScriptWrite: preserveLiveScript, onResourceWrite: () => { written = true; } });
+  } finally {
+    if (written) {
+      const key = normalizePathForComparison(config.resourceRoot);
+      resourceVersions.set(key, (resourceVersions.get(key) ?? 0) + 1);
+      for (const key of ['cardTools', 'routeValidation']) {
+        const loaded = await loadCoreModule(config, moduleCache, key);
+        loaded.closeSharedCardsDatabase();
+      }
+    }
+  }
 }
 
 async function executeReplayTool(name, config, moduleCache, context, input) {
@@ -838,29 +1037,21 @@ async function loadCoreModule(config, moduleCache, key) {
   const fullPath = resolve(config.runtimeRoot, relative);
   const href = pathToFileURL(fullPath).href;
   if (!moduleCache.has(href)) {
-    moduleCache.set(href, importWithSourceCwd(href, config.runtimeRoot));
+    moduleCache.set(href, import(href));
   }
   return moduleCache.get(href);
 }
 
-async function importWithSourceCwd(href, cwd) {
-  const originalCwd = process.cwd();
-  try {
-    process.chdir(cwd);
-    return await import(href);
-  } finally {
-    process.chdir(originalCwd);
-  }
-}
-
 function prepareContext(context, config) {
   const session = resolveSession(context) ?? createYgoSession({ config });
-  const runner = resolveRunner(context) ?? session.runner ?? null;
+  const runner = session.runner ?? resolveRunner(context) ?? null;
   return {
     ...asRecord(context),
     config,
     session,
     runner,
+    resourceVersion: resourceVersions.get(normalizePathForComparison(config.resourceRoot)) ?? 0,
+    dataOptions: toDataOptions({}, config),
     cardsDbPath: config.cardsDbPath,
     cardsDbPaths: config.cardsDbPaths,
     dbPath: config.cardsDbPath,
@@ -871,7 +1062,7 @@ function prepareContext(context, config) {
 }
 
 function injectInputDefaults(name, input, config) {
-  if (name === 'inspectCardDataSources' || name === 'getBanlistContext' || name === 'refreshCardDataSources') {
+  if (name === 'inspectCardDataSources' || name === 'getBanlistContext' || name === 'refreshCardDataSources' || name === 'parseYrpRoute') {
     return asRecord(input);
   }
   return {
@@ -891,10 +1082,17 @@ function toDataOptions(input, config) {
   const record = asRecord(input);
   return {
     ...record,
-    scriptsDir: record.scriptsDir ?? config.scriptsDir,
-    scriptDirs: record.scriptDirs ?? config.scriptDirs,
-    prereleaseDir: record.prereleaseDir ?? config.prereleaseDir,
-    activeDataDir: record.activeDataDir ?? resolve(config.resourceRoot, 'lib'),
+    resourceRoot: config.resourceRoot,
+    dataDir: config.cacheDir,
+    scriptsDir: config.scriptsDir,
+    scriptDirs: config.scriptDirs,
+    prereleaseDir: config.prereleaseDir,
+    activeDataDir: resolve(config.resourceRoot, 'lib'),
+    cardsPath: config.cardsDbPath,
+    cardDbPaths: config.cardsDbPaths,
+    prereleaseReleaseDbPath: config.prereleaseReleaseDbPath,
+    prereleaseUpdateDbPath: config.prereleaseUpdateDbPath,
+    prereleaseScriptsDir: config.prereleaseScriptsDir,
   };
 }
 
@@ -1087,6 +1285,7 @@ async function exportSessionDeck(context, input, config) {
     const baseDir = readString(config.deckDir) ?? resolve(config.skillRoot, 'output', 'decks');
     const target = requested ?? readString(session.metadata.currentDeckName) ?? 'deck.ydk';
     savedPath = resolve(baseDir, /\.ydk$/i.test(target) ? target : `${target}.ydk`);
+    if (!await isSafeOutputPath(savedPath, resolve(baseDir))) return { ok: false, error: 'exportSessionDeck resolved outside the configured deck output directory.' };
     await mkdir(dirname(savedPath), { recursive: true });
     await writeFile(savedPath, ydk, 'utf8');
   }
@@ -1483,7 +1682,10 @@ async function saveRouteFilePortable(config, moduleCache, context, input) {
   if (typeof validate !== 'function') {
     return { ok: false, code: 'MISSING_EXPORT', error: 'routeValidation.validateVerifiedRouteReport is not available.' };
   }
-  const validation = validate(context, content);
+  const session = context.session;
+  const activeDeck = readSessionDeck(session, { active: true });
+  const migrations = await loadIdMigrationMap(config);
+  const validation = validate({ ...context, activeDeck, cardIdMigrations: migrations.map }, content);
   if (!validation.ok) return validation;
 
   const format = normalizeRouteFormat(record.format);
@@ -1493,7 +1695,7 @@ async function saveRouteFilePortable(config, moduleCache, context, input) {
     format,
   );
   const outputPath = resolve(outputDir, fileName);
-  if (!isInsideDirectory(outputPath, outputDir)) {
+  if (!await isSafeOutputPath(outputPath, outputDir)) {
     return { ok: false, error: 'saveRouteFile resolved outside the configured route output directory.' };
   }
 
@@ -1552,8 +1754,8 @@ function resolveRunner(context) {
   return record.runner ?? asRecord(record.session).runner ?? null;
 }
 
-function readSessionDeck(session) {
-  const deck = session?.metadata?.currentDeck;
+function readSessionDeck(session, { active = false } = {}) {
+  const deck = (active ? session?.runner?.playerDeck : null) ?? session?.metadata?.currentDeck;
   if (!deck || !Array.isArray(deck.main) || !Array.isArray(deck.extra) || !Array.isArray(deck.side)) return null;
   return cloneDeck(deck);
 }
@@ -1597,7 +1799,7 @@ function checkOneDeckCard(query, index, deckIds, cardsDb, migrations) {
   };
 }
 
-async function migrateLegacySession(context, config, moduleCache) {
+async function migrateLegacySession(context, config, moduleCache, { validateOpening = true } = {}) {
   const session = resolveSession(context);
   if (!session) return;
   const deck = readSessionDeck(session);
@@ -1635,7 +1837,7 @@ async function migrateLegacySession(context, config, moduleCache) {
     }
     const currentDeck = readSessionDeck(session);
     const currentOpening = readFixedOpeningCards(session);
-    if (currentDeck && currentOpening.length > 0) {
+    if (validateOpening && currentDeck && currentOpening.length > 0) {
       const availability = checkOpeningAvailability(currentDeck.main, currentOpening);
       if (!availability.ok) throwMigrationError('SESSION_OPENING_NOT_IN_DECK', 'Saved session fixed opening is not available in the migrated main deck.', availability);
     }
@@ -1895,6 +2097,27 @@ function buildSafeRouteFileName(rawName, format) {
   return base.toLowerCase().endsWith(extension) ? base : `${base}${extension}`;
 }
 
+async function isSafeOutputPath(target, directory) {
+  if (!isInsideDirectory(target, directory)) return false;
+  let entry = target;
+  while (normalizePathForComparison(entry) !== normalizePathForComparison(directory)) {
+    const info = await lstat(entry).catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (info) {
+      const root = await realpath(directory);
+      const actual = await realpath(entry).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+      return actual !== null && isInsideDirectory(actual, root);
+    }
+    entry = dirname(entry);
+  }
+  return true;
+}
+
 function isInsideDirectory(targetPath, directory) {
   const normalizedDirectory = normalizePathForComparison(directory);
   const normalizedTarget = normalizePathForComparison(targetPath);
@@ -1902,7 +2125,8 @@ function isInsideDirectory(targetPath, directory) {
 }
 
 function normalizePathForComparison(targetPath) {
-  return resolve(targetPath).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const path = resolve(targetPath).replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? path.toLowerCase() : path;
 }
 
 function normalizeRouteFormat(value) {

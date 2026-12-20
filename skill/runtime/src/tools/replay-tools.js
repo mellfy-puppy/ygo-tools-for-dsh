@@ -184,13 +184,16 @@ export async function parseYrpRoute(context, input = {}) {
     };
   }
 
+  const compatible = record.ygopro2Compatible === true;
   const parseResult = await parseYrpRouteFromBuffer(payload, {
+    ygopro2Compatible: compatible,
+    ygoPro2Root: record.ygoPro2Root,
     fileName: source.fileName,
     sourcePath: null,
     cardsPaths: readPathArray(record.cardsDbPaths ?? record.dbPaths)
-      ?? readPathArray(asRecord(asRecord(context).config).cardsDbPaths),
+      ?? (compatible ? undefined : readPathArray(asRecord(asRecord(context).config).cardsDbPaths)),
     scriptDirs: readPathArray(record.scriptDirs)
-      ?? readPathArray(asRecord(asRecord(context).config).scriptDirs),
+      ?? (compatible ? undefined : readPathArray(asRecord(asRecord(context).config).scriptDirs)),
   });
 
   if (!parseResult.ok) {

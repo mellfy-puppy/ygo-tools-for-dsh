@@ -1,13 +1,15 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { serializeYdkText } from './deck-core.mjs';
+import { readSelectionCards } from '../runtime/src/tools/state-tools.js';
 
 const require = createRequire(import.meta.url);
 const BUNDLED_SERVER_EXECUTABLE = fileURLToPath(new URL('../resources/ygopro2-bridge/server/AI.Server.exe', import.meta.url));
@@ -40,6 +42,29 @@ export async function createYgoPro2DuelRunner(options) {
   }
 }
 
+export async function validateYgoPro2Launch(options, existing) {
+  const runner = new YgoPro2DuelRunner(options);
+  validateLaunchOptions(runner);
+  if (runner.hostMode) {
+    const [server, cards, scripts] = await Promise.all([
+      stat(BUNDLED_SERVER_EXECUTABLE), stat(runner.cardData.cardsDbPath), stat(runner.cardData.scriptsDir),
+    ]);
+    if (!server.isFile() || !cards.isFile() || !scripts.isDirectory()) throw new Error('Hosted server resources are incomplete.');
+    const replacingSamePort = existing?.hostMode && existing.hostPort === runner.hostPort &&
+      (existing.bindAddress === runner.bindAddress || [existing.bindAddress, runner.bindAddress].includes('0.0.0.0'));
+    if (!replacingSamePort) {
+      const probe = net.createServer();
+      probe.listen(runner.hostPort, runner.bindAddress);
+      await once(probe, 'listening');
+      await new Promise(resolve => probe.close(resolve));
+    }
+  } else {
+    const paths = runner.installation.paths;
+    const archive = await JSZip.loadAsync(await readFile(paths.scriptArchive ?? join(runner.installation.root, 'data', 'script.zip')));
+    if (!archive.file('script/constant.lua')) throw new Error('The selected YGOPro2 script.zip is missing script/constant.lua.');
+  }
+}
+
 export function isYgoPro2DuelRunner(value) {
   return Boolean(value?.duelBackend === 'ygopro2-ai-server' && value?.externalDuel === true);
 }
@@ -65,7 +90,10 @@ export async function executeYgoPro2Action(runner, input = {}, formatCurrentStat
       return { ok: false, code: 'YGOPRO2_ACTION_FAILED', error: error instanceof Error ? error.message : String(error) };
     }
     const waited = await waitForYgoPro2HostEvent(runner, { waitMs: input.waitMs }, formatCurrentState, input.graveyardLimit);
-    return { ...waited, data: { executedAction: summarizeAction(prepared.action, prepared.index), ...waited.data } };
+    return {
+      ...waited,
+      data: { executedAction: summarizeAction(prepared.action, prepared.index), committed: waited.ok && !runner.pendingHostAction, ...waited.data },
+    };
   }
   try {
     await runner.submitResponse(prepared.response, prepared.action);
@@ -107,7 +135,8 @@ export async function waitForYgoPro2HostEvent(runner, input = {}, formatCurrentS
   const result = await runner.waitForHostEvent(waitMs);
   const includeState = result.event === 'decision' || result.event === 'terminal';
   return {
-    ok: true,
+    ok: result.event !== 'error',
+    ...(result.event === 'error' ? { code: runner.disposed ? 'YGOPRO2_ROOM_CLOSED' : 'YGOPRO2_HOST_ERROR', error: result.error } : {}),
     data: {
       ...result,
       nextDecision: result.decisionPending ? summarizeDecision(runner.currentDecision) : null,
@@ -147,6 +176,7 @@ export function getYgoPro2BridgeStatus(context) {
       ok: true,
       data: {
         running: false,
+        roomId: null,
         liveDuelBridge: false,
         discovery: session?.metadata?.ygoPro2Discovery ?? null,
       },
@@ -155,7 +185,7 @@ export function getYgoPro2BridgeStatus(context) {
   return { ok: true, data: runner.getBridgeStatus() };
 }
 
-class YgoPro2DuelRunner {
+export class YgoPro2DuelRunner {
   constructor(options) {
     this.duelBackend = 'ygopro2-ai-server';
     this.externalDuel = true;
@@ -198,13 +228,16 @@ class YgoPro2DuelRunner {
     this.surrenderedAt = null;
     // Host mode: a human YGOPro2 client joins by IP:port and plays against the model.
     this.hostMode = options.mode === 'host';
-    this.hostPort = Number.isSafeInteger(Number(options.hostPort)) ? Number(options.hostPort) : DEFAULT_HOST_PORT;
+    this.hostPort = options.hostPort != null && Number.isSafeInteger(Number(options.hostPort)) ? Number(options.hostPort) : DEFAULT_HOST_PORT;
     this.bindAddress = readString(options.bindAddress) ?? '127.0.0.1';
     this.botName = (readString(options.botName) ?? 'DSH-AI').slice(0, 20);
     this.publicServer = null;
     this.humanSockets = new Set();
+    this.publicUpstreamSockets = new Set();
     this.humanConnectedAt = null;
     this.decisionReady = false;
+    this.onActionCommitted = options.onActionCommitted;
+    this.pendingHostAction = null;
     this.chatInbox = [];
     this.chatLog = [];
     this.hostError = null;
@@ -310,7 +343,7 @@ class YgoPro2DuelRunner {
       `EpisodeId=${this.episodeId}`,
       'AgentTimeoutMs=0',
       'FullDuel=true',
-      `DbPath=${this.cardData.cardsDbPath}`,
+      `DbPath=${this.compatibilityRuntime.cardDatabases[0]}`,
     ];
     const extraDbs = this.compatibilityRuntime.cardDatabases.slice(1);
     if (extraDbs.length > 0) args.push(`ExtraDbPaths=${extraDbs.join(';')}`);
@@ -330,6 +363,8 @@ class YgoPro2DuelRunner {
       this.humanConnectedAt ??= new Date().toISOString();
       socket.setNoDelay(true);
       const upstream = net.createConnection({ host: '127.0.0.1', port: this.duelPort });
+      this.publicUpstreamSockets.add(upstream);
+      upstream.once('close', () => this.publicUpstreamSockets.delete(upstream));
       upstream.setNoDelay(true);
       socket.pipe(upstream);
       upstream.pipe(socket);
@@ -364,6 +399,7 @@ class YgoPro2DuelRunner {
         : error));
       this.publicServer.listen(this.hostPort, this.bindAddress, resolvePromise);
     });
+    this.hostPort = this.publicServer.address().port;
   }
 
   notifyHost() {
@@ -371,7 +407,7 @@ class YgoPro2DuelRunner {
   }
 
   hasHostEvent() {
-    return Boolean(this.hostError || this.currentDecision?.terminal || this.decisionReady || this.chatInbox.length > 0);
+    return Boolean(this.disposed || this.hostError || this.currentDecision?.terminal || this.decisionReady || this.chatInbox.length > 0);
   }
 
   async waitForHostEvent(timeoutMs) {
@@ -386,6 +422,7 @@ class YgoPro2DuelRunner {
         this.hostWaiters.add(done);
       });
     }
+    if (this.disposed) return { event: 'error', error: 'YGOPro2 room closed.', chat: [], decisionPending: false };
     const chat = this.chatInbox.splice(0);
     const terminal = Boolean(this.currentDecision?.terminal);
     const autoResolved = this.takeAutoResolved();
@@ -418,6 +455,7 @@ class YgoPro2DuelRunner {
     if (!this.hostMode) return null;
     const hosts = this.bindAddress === '0.0.0.0' ? ['127.0.0.1', ...lanAddresses()] : [this.bindAddress];
     return {
+      roomId: this.episodeId,
       bindAddress: this.bindAddress,
       port: this.hostPort,
       connectAddresses: hosts.map((host) => `${host}:${this.hostPort}`),
@@ -434,7 +472,7 @@ class YgoPro2DuelRunner {
   async startTurnOrderProxy(duelPort) {
     this.turnOrderProxyServer = net.createServer((socket) => {
       if (this.turnOrderProxySocket && !this.turnOrderProxySocket.destroyed) {
-        socket.destroy(new Error('Only one model client is allowed through the turn-order proxy.'));
+        socket.destroy();
         return;
       }
       this.turnOrderProxySocket = socket;
@@ -493,7 +531,7 @@ class YgoPro2DuelRunner {
   async startPolicyServer() {
     this.policyServer = net.createServer((socket) => {
       if (this.policySocket && !this.policySocket.destroyed) {
-        socket.destroy(new Error('Only one external policy client is allowed per duel.'));
+        socket.destroy();
         return;
       }
       this.policySocket = socket;
@@ -525,7 +563,7 @@ class YgoPro2DuelRunner {
   }
 
   handlePolicyRequest(request) {
-    if (!request || request.episodeId !== this.episodeId) return;
+    if (this.disposed || !request || request.episodeId !== this.episodeId) return;
     const scriptErrors = this.getScriptErrors();
     if (scriptErrors.length > 0) {
       const serverLog = this.logs.get('ai-server')?.logs ?? '';
@@ -536,7 +574,9 @@ class YgoPro2DuelRunner {
       const message = ygopro.YGOProMessages.getInstanceFromPayload(payload);
       if (!message) throw new Error(`Unsupported YGOPro2 decision message: ${request.message ?? payload[0] ?? 'unknown'}.`);
       const decision = this.enumerator.tryBuildDecisionFromMessage(message);
+      if (decision?.terminal) throw new Error(`AI.Server rejected a response: ${decision.reason}.`);
       if (!decision) throw new Error(`Unable to enumerate YGOPro2 decision ${message.constructor?.name ?? request.message ?? 'unknown'}.`);
+      this.commitHostAction();
       decision.responsePlayer = 0;
       this.currentState = normalizePolicyState(request.state);
       // A decision with exactly one legal answer (most often a chain window
@@ -568,6 +608,8 @@ class YgoPro2DuelRunner {
       return;
     }
     if (request.type === 'terminal') {
+      if (!/retry|error|fail/i.test(String(request.result))) this.commitHostAction();
+      else { this.failPending(new Error(`AI.Server rejected a response: ${request.result}.`)); return; }
       this.currentState = normalizePolicyState(request.state);
       this.terminalResult = this.surrenderRequested ? 'surrender' : String(request.result ?? 'unknown');
       this.currentDecision = {
@@ -601,25 +643,40 @@ class YgoPro2DuelRunner {
     return this.autoResolved.splice(0);
   }
 
+  commitHostAction() {
+    const action = this.pendingHostAction;
+    this.pendingHostAction = null;
+    if (action) {
+      this.actionHistory.push(action);
+      this.onActionCommitted?.(summarizeAction(action));
+    }
+  }
+
   async submitResponse(response, action) {
     if (!this.policySocket || this.policySocket.destroyed) throw new Error('YGOPro2 external policy socket is not connected.');
     if (this.currentDecision?.terminal) throw new Error(`YGOPro2 duel is terminal: ${this.currentDecision.reason}.`);
-    const responseBytes = Uint8Array.from(response ?? []);
+    if (!this.decisionReady || this.pendingUpdate) throw new Error('A YGOPro2 response is already pending.');
+    const responseBytes = Uint8Array.from(response);
+    const submitted = { ...action, response: responseBytes };
     this.consecutiveAutoResolved = 0;
-    this.actionHistory.push({
-      label: String(action?.label ?? ''),
-      kind: String(action?.kind ?? ''),
-      response: responseBytes,
-    });
+    this.decisionReady = false;
+    const payload = `${JSON.stringify({ responseBase64: Buffer.from(responseBytes).toString('base64') })}\n`;
     if (this.hostMode) {
-      // The human may take any time; callers wait with waitForHostEvent.
-      this.decisionReady = false;
-      this.policySocket.write(`${JSON.stringify({ responseBase64: Buffer.from(responseBytes).toString('base64') })}\n`);
-      return;
+      this.pendingHostAction = submitted;
+      await new Promise((resolve, reject) => {
+        this.policySocket.write(payload, error => {
+          if (error) {
+            this.failPending(error);
+            reject(error);
+          } else resolve();
+        });
+      });
+    } else {
+      const nextUpdate = this.waitForUpdate(this.decisionTimeoutMs);
+      this.policySocket.write(payload, error => { if (error) this.failPending(error); });
+      await nextUpdate;
+      this.actionHistory.push(submitted);
     }
-    const nextUpdate = this.waitForUpdate(this.decisionTimeoutMs);
-    this.policySocket.write(`${JSON.stringify({ responseBase64: Buffer.from(responseBytes).toString('base64') })}\n`);
-    await nextUpdate;
   }
 
   async surrenderAndWaitForReplay(timeoutMs = 10000) {
@@ -675,6 +732,7 @@ class YgoPro2DuelRunner {
 
   failPending(error) {
     const failure = error instanceof Error ? error : new Error(String(error));
+    this.pendingHostAction = null;
     if (this.hostMode && !this.disposed && !this.currentDecision?.terminal && !this.hostError) {
       this.hostError = failure.message;
       this.notifyHost();
@@ -688,7 +746,8 @@ class YgoPro2DuelRunner {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    const record = { label, child, logs: '' };
+    const closed = new Promise(resolve => child.once('close', resolve));
+    const record = { label, child, logs: '', closed };
     const collect = (chunk) => { record.logs = `${record.logs}${chunk.toString()}`.slice(-MAX_LOG_LENGTH); };
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
@@ -719,7 +778,9 @@ class YgoPro2DuelRunner {
     const scriptErrors = this.getScriptErrors();
     return {
       mode: this.hostMode ? 'host' : 'windbot-opponent',
+      resourceVersion: this.resourceVersion ?? null,
       room: this.getRoomInfo(),
+      roomId: this.hostMode ? this.episodeId : null,
       decisionPending: this.hostMode ? this.decisionReady : undefined,
       hostEventPending: this.hostMode ? this.hasHostEvent() : undefined,
       autoResolvedForcedDecisions: this.autoResolvedTotal,
@@ -754,7 +815,7 @@ class YgoPro2DuelRunner {
         resourceMappings: this.compatibilityRuntime.resourceMappings.map((entry) => ({ ...entry })),
         scriptErrors,
       } : null,
-      processes: this.processes.map(({ label, child }) => ({ label, pid: child.pid ?? null, running: child.exitCode === null })),
+      processes: this.processes.map(({ label, child }) => ({ label, pid: child.pid ?? null, running: Boolean(child.pid) && child.exitCode === null && child.signalCode === null })),
       paths: {
         ygoPro2Root: this.installation?.root ?? null,
         aiServer: this.hostMode ? BUNDLED_SERVER_EXECUTABLE : this.installation?.paths?.serverExecutable ?? null,
@@ -771,42 +832,49 @@ class YgoPro2DuelRunner {
   }
 
   destroyDuel() {
-    void this.dispose();
+    return this.dispose();
   }
 
-  async dispose() {
-    if (this.disposed) return;
+  dispose() {
+    return this.disposePromise ??= this.release();
+  }
+
+  async release() {
     this.disposed = true;
+    this.decisionReady = false;
     this.failPending(new Error('YGOPro2 duel was disposed.'));
     this.notifyHost();
-    for (const socket of this.humanSockets) socket.destroy();
-    if (this.publicServer) {
-      await Promise.race([
-        new Promise((resolvePromise) => this.publicServer.close(resolvePromise)),
-        delay(1000),
-      ]);
-    }
-    this.policySocket?.destroy();
-    this.turnOrderProxySocket?.destroy();
-    this.turnOrderUpstreamSocket?.destroy();
-    for (const { child } of [...this.processes].reverse()) {
-      if (child.exitCode === null && !child.killed) child.kill();
-    }
-    if (this.policyServer) {
-      await Promise.race([
-        new Promise((resolvePromise) => this.policyServer.close(resolvePromise)),
-        delay(1000),
-      ]);
-    }
-    if (this.turnOrderProxyServer) {
-      await Promise.race([
-        new Promise((resolvePromise) => this.turnOrderProxyServer.close(resolvePromise)),
-        delay(1000),
-      ]);
-    }
-    if (this.tempDirectory) await rm(this.tempDirectory, { recursive: true, force: true });
-    try { this.enumerator?.destroyDuel?.(); } catch { }
+    const servers = [this.publicServer, this.policyServer, this.turnOrderProxyServer].filter(Boolean);
+    const closedServers = servers.map(server => new Promise(resolve => server.close(resolve)));
+    const sockets = [
+      ...this.humanSockets, ...this.publicUpstreamSockets, this.policySocket,
+      this.turnOrderProxySocket, this.turnOrderUpstreamSocket,
+    ].filter(Boolean);
+    const closedSockets = sockets.filter(socket => !socket.closed)
+      .map(socket => new Promise(resolve => { socket.once('close', resolve); socket.destroy(); }));
+    await Promise.all([...closedServers, ...closedSockets, ...[...this.processes].reverse().map(stopProcess)]);
+    if (this.tempDirectory) await rm(this.tempDirectory, { recursive: true, force: true, maxRetries: 3 });
+    if (this.enumerator?.dispose) await this.enumerator.dispose();
+    else await this.enumerator?.destroyDuel?.();
   }
+}
+
+async function stopProcess({ child, closed }) {
+  if (child.pid && child.exitCode === null && child.signalCode === null) {
+    child.kill();
+    let timer;
+    try {
+      await Promise.race([
+        closed,
+        new Promise(resolve => {
+          timer = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 1500);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  await closed;
 }
 
 function prepareSelectedAction(decisionValue, inputValue) {
@@ -828,7 +896,10 @@ function prepareSelectedAction(decisionValue, inputValue) {
     const response = decision.message.prepareResponse(selected);
     return {
       ok: true,
-      action: { label: `分层选择${selectionIndexes.length}张卡片(indices=${selectionIndexes.join(',')})`, kind: 'factorized_select_card', response, text: '' },
+      action: {
+        label: `分层选择${selectionIndexes.length}张卡片(indices=${selectionIndexes.join(',')})`,
+        kind: 'factorized_select_card', response, text: '', cards: readSelectionCards(actions, selectionIndexes),
+      },
       response,
       index: -1,
     };
@@ -862,7 +933,7 @@ function actionResponseBytes(action) {
 }
 
 function summarizeAction(action, index) {
-  return { index, label: String(action?.label ?? `Action #${index}`), kind: String(action?.kind ?? ''), description: String(action?.text ?? '').replace(/\s+/g, ' ').slice(0, 180) };
+  return { index, ...(Array.isArray(action?.cards) ? { cards: action.cards } : {}), label: String(action?.label ?? `Action #${index}`), kind: String(action?.kind ?? ''), description: String(action?.text ?? '').replace(/\s+/g, ' ').slice(0, 180) };
 }
 
 // Returns the only legal action when the decision leaves no real choice;
@@ -917,7 +988,7 @@ function validateLaunchOptions(runner) {
 export async function prepareYgoPro2CompatibilityRuntime(installation, runtimeRoot) {
   const sourceRoot = installation?.root;
   const sourceScripts = installation?.paths?.scriptsDirectory;
-  const sourceArchive = sourceRoot ? join(sourceRoot, 'data', 'script.zip') : null;
+  const sourceArchive = installation?.paths?.scriptArchive ?? (sourceRoot ? join(sourceRoot, 'data', 'script.zip') : null);
   if (!sourceRoot || !sourceScripts || !sourceArchive) {
     throw new Error('YGOPro2 compatibility runtime requires an installation root, script directory, and data/script.zip.');
   }
@@ -965,7 +1036,10 @@ export async function prepareYgoPro2CompatibilityRuntime(installation, runtimeRo
   let patchedScripts = await patchLuaTree(runtimeScripts, compatibilityPrelude, compatibilityGlobals, new Set(bootstrapFiles));
 
   const runtimeData = join(runtimeRoot, 'data');
-  await cp(join(sourceRoot, 'data'), runtimeData, { recursive: true, force: true });
+  await mkdir(runtimeData, { recursive: true });
+  await cp(join(sourceRoot, 'data'), runtimeData, { recursive: true, force: true }).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
   for (const entry of Object.values(archive.files)) {
     if (entry.dir || !/^script\/.+\.lua$/i.test(entry.name) || /^script\/(?:constant|utility|procedure)\.lua$/i.test(entry.name)) continue;
     const source = await entry.async('nodebuffer');
@@ -989,18 +1063,19 @@ export async function prepareYgoPro2CompatibilityRuntime(installation, runtimeRo
   }
 
   const resourceMappings = [];
-  for (const name of ['cdb', 'config']) {
-    const source = join(sourceRoot, name);
-    const target = join(runtimeRoot, name);
-    try {
-      await linkOrCopyDirectory(source, target);
-      resourceMappings.push({ name, source, target });
-    } catch (error) {
-      if (name === 'cdb') {
-        throw new Error(`Unable to stage required YGOPro2 resource directory ${source}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
+  const runtimeCdb = join(runtimeRoot, 'cdb');
+  await mkdir(runtimeCdb, { recursive: true });
+  await cp(join(sourceRoot, 'cdb'), runtimeCdb, { recursive: true, force: true }).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  await copyFile(installation.paths.cardsDatabase, join(runtimeCdb, 'cards.cdb'));
+  resourceMappings.push({ name: 'cdb', source: installation.paths.cardsDatabase, target: runtimeCdb, mode: 'isolated-copy' });
+  const sourceConfig = join(sourceRoot, 'config');
+  const targetConfig = join(runtimeRoot, 'config');
+  await cp(sourceConfig, targetConfig, { recursive: true }).then(
+    () => resourceMappings.push({ name: 'config', source: sourceConfig, target: targetConfig, mode: 'isolated-copy' }),
+    error => { if (error.code !== 'ENOENT') throw error; },
+  );
   await mkdir(join(runtimeRoot, 'replay'), { recursive: true });
   await mkdir(join(runtimeRoot, 'deck'), { recursive: true });
   resourceMappings.unshift(
@@ -1084,6 +1159,8 @@ export async function syncBundledClientCardData(clientExecutable, cardData) {
     [data.prereleaseReleaseDbPath, join(root, 'expansions', 'test-release.cdb')],
     [data.prereleaseUpdateDbPath, join(root, 'expansions', 'test-update.cdb')],
     [data.lflistPath, join(root, 'config', 'lflist.conf')],
+    [data.stringsPath, join(root, 'config', 'strings.conf')],
+    [data.prereleaseStringsPath, join(root, 'expansions', 'test-strings.conf')],
   ];
   const updated = [];
   for (const [source, target] of copies) {
@@ -1115,8 +1192,11 @@ export async function launchYgoPro2Client(runner, clientExecutable) {
     const child = spawn(clientExecutable, ['-n', name, '-h', host, '-p', String(runner.hostPort), '-j'], {
       cwd: root,
       detached: true,
+      windowsHide: false,
       stdio: 'ignore',
     });
+    try { await once(child, 'spawn'); }
+    catch (error) { return { launched: false, reason: error.message, client: clientExecutable }; }
     child.on('error', () => {});
     child.unref();
   }
@@ -1159,15 +1239,17 @@ export async function prepareBundledServerRuntime(cardData, runtimeRoot) {
   const serverExecutable = join(runtimeRoot, basename(BUNDLED_SERVER_EXECUTABLE));
   await copyFile(BUNDLED_SERVER_EXECUTABLE, serverExecutable);
   await mkdir(join(runtimeRoot, 'cdb'), { recursive: true });
-  await copyFile(data.cardsDbPath, join(runtimeRoot, 'cdb', 'cards.cdb'));
+  const cardsPath = join(runtimeRoot, 'cdb', 'cards.cdb');
+  await copyFile(data.cardsDbPath, cardsPath);
   const expansions = join(runtimeRoot, 'expansions');
   await mkdir(expansions, { recursive: true });
   const prereleaseDbs = [];
-  for (const path of [data.prereleaseReleaseDbPath, data.prereleaseUpdateDbPath]) {
+  for (const [path, name] of [[data.prereleaseReleaseDbPath, 'test-release.cdb'], [data.prereleaseUpdateDbPath, 'test-update.cdb']]) {
     if (!path) continue;
+    const target = join(expansions, name);
     try {
-      await copyFile(path, join(expansions, basename(path)));
-      prereleaseDbs.push(path);
+      await copyFile(path, target);
+      prereleaseDbs.push(target);
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
     }
@@ -1179,9 +1261,10 @@ export async function prepareBundledServerRuntime(cardData, runtimeRoot) {
   if (data.prereleaseScriptsDir) {
     const archive = new JSZip();
     try {
-      for (const entry of await readdir(data.prereleaseScriptsDir, { withFileTypes: true })) {
-        if (!entry.isFile() || !/^[A-Za-z0-9_]+\.lua$/i.test(entry.name)) continue;
-        archive.file(`script/${entry.name}`, await readFile(join(data.prereleaseScriptsDir, entry.name)));
+      for (const entry of await readdir(data.prereleaseScriptsDir, { withFileTypes: true, recursive: true })) {
+        const name = relative(data.prereleaseScriptsDir, join(entry.parentPath, entry.name)).replace(/\\/g, '/');
+        if (!entry.isFile() || !/^(?:patches\/)?[A-Za-z0-9_-]+\.lua$/i.test(name)) continue;
+        archive.file(`script/${name}`, await readFile(join(data.prereleaseScriptsDir, name)));
         prereleaseScripts += 1;
       }
     } catch (error) {
@@ -1191,7 +1274,7 @@ export async function prepareBundledServerRuntime(cardData, runtimeRoot) {
       await writeFile(join(expansions, 'dsh-prerelease-scripts.zip'), await archive.generateAsync({ type: 'nodebuffer' }));
     }
   }
-  await linkOrCopyDirectory(data.scriptsDir, join(runtimeRoot, 'script'));
+  await cp(data.scriptsDir, join(runtimeRoot, 'script'), { recursive: true });
   await mkdir(join(runtimeRoot, 'config'), { recursive: true });
   if (data.lflistPath) {
     await copyFile(data.lflistPath, join(runtimeRoot, 'config', 'lflist.conf')).catch((error) => {
@@ -1209,20 +1292,11 @@ export async function prepareBundledServerRuntime(cardData, runtimeRoot) {
     patchedScripts: 0,
     resourceMappings: [
       { name: 'cdb', source: data.cardsDbPath, target: join(runtimeRoot, 'cdb', 'cards.cdb'), mode: 'copy' },
-      { name: 'script', source: data.scriptsDir, target: join(runtimeRoot, 'script'), mode: 'link-or-copy' },
+      { name: 'script', source: data.scriptsDir, target: join(runtimeRoot, 'script'), mode: 'copy' },
       { name: 'expansions', source: data.prereleaseScriptsDir ?? null, target: expansions, mode: 'prerelease', prereleaseDbs, prereleaseScripts },
     ],
-    cardDatabases: [data.cardsDbPath, ...prereleaseDbs],
+    cardDatabases: [cardsPath, ...prereleaseDbs],
   };
-}
-
-async function linkOrCopyDirectory(source, target) {
-  try {
-    await symlink(source, target, process.platform === 'win32' ? 'junction' : 'dir');
-  } catch (error) {
-    if (error?.code === 'ENOENT') throw error;
-    await cp(source, target, { recursive: true, force: true });
-  }
 }
 
 async function reserveLoopbackPort() {

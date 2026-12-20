@@ -2,6 +2,7 @@
 
 import {
   getCurrentState,
+  getDecisionName,
   listActions,
 } from './state-tools.js';
 
@@ -10,7 +11,7 @@ const DEFAULT_GRAVEYARD_LIMIT = 6;
 const MAX_NAME_LENGTH = 80;
 const MAX_NOTE_LENGTH = 240;
 
-/** @typedef {{ id: string, name: string, note: string | null, kind: 'manual' | 'auto', createdAt: string, updatedAt: string, restoredAt?: string | null, state: unknown, runnerConfig: unknown, summary: CheckpointStateSummary }} CheckpointRecord */
+/** @typedef {{ id: string, name: string, note: string | null, kind: 'manual' | 'auto', createdAt: string, updatedAt: string, restoredAt?: string | null, state: unknown, runner: WeakRef<object>, generation: number | null, resourceVersion: number | null, evidence: unknown, summary: CheckpointStateSummary }} CheckpointRecord */
 /** @typedef {{ historyLength: number | null, decision: string | null, terminal: boolean, actionCount: number | null }} CheckpointStateSummary */
 /** @typedef {{ counter: number, checkpoints: Map<string, CheckpointRecord> }} CheckpointStore */
 /** @typedef {{ name?: unknown, note?: unknown, overwrite?: unknown, graveyardLimit?: unknown }} SaveCheckpointInput */
@@ -18,6 +19,7 @@ const MAX_NOTE_LENGTH = 240;
 /** @typedef {{ includeAutomatic?: unknown }} ListCheckpointsInput */
 /** @typedef {{ id?: unknown, name?: unknown, all?: unknown, includeAutomatic?: unknown }} DeleteCheckpointInput */
 
+export const MAX_AUTOMATIC_CHECKPOINTS = 32;
 /** @type {WeakMap<object, CheckpointStore>} */
 const checkpointStores = new WeakMap();
 
@@ -43,13 +45,13 @@ export function saveCheckpoint(context, input = {}) {
  * Save a hidden automatic rollback point before a mutating game action.
  *
  * @param {unknown} context
- * @param {{ name?: string, note?: string }} [options]
+ * @param {{ name?: string, note?: string, state?: unknown, historyLength?: number | null, summary?: CheckpointStateSummary }} [options]
  */
 export function saveAutomaticCheckpoint(context, options = {}) {
   const resolved = resolveSessionAndRunner(context);
   if (!resolved.ok) return resolved;
 
-  const historyLength = readHistoryLength(resolved.runner);
+  const historyLength = options.historyLength === undefined ? readHistoryLength(resolved.runner) : options.historyLength;
   const nextHistory = historyLength === null ? 'unknown' : String(historyLength + 1);
   const nextId = getCheckpointStore(resolved.session).counter + 1;
   return saveCheckpointInternal(resolved.session, resolved.runner, {
@@ -57,6 +59,9 @@ export function saveAutomaticCheckpoint(context, options = {}) {
     note: readLimitedString(options.note, MAX_NOTE_LENGTH) ?? 'Automatic checkpoint before executeAction.',
     overwrite: false,
     kind: 'auto',
+    state: options.state,
+    historyLength,
+    summary: options.summary,
   });
 }
 
@@ -80,17 +85,29 @@ export function restoreCheckpoint(context, input = {}) {
     return { ok: false, error: 'No matching checkpoint found. Call listCheckpoints to inspect available save points.' };
   }
 
+  if (selected.runner.deref() !== resolved.runner ||
+      selected.resourceVersion !== (resolved.runner.resourceVersion ?? null) ||
+      selected.generation !== (resolved.session.duelEvidence?.generation ?? null)) {
+    return { ok: false, code: 'INCOMPATIBLE_CHECKPOINT', error: 'This checkpoint belongs to another duel or resource version.' };
+  }
+
   try {
-    restoreRunnerConfig(resolved.runner, selected.runnerConfig);
     resolved.runner.restoreState(cloneRunnerState(selected.state));
+    resolved.runner.requiresReset = false;
   } catch (error) {
+    resolved.runner.requiresReset = true;
     return {
       ok: false,
+      requiresReset: true,
       error: `Failed to restore checkpoint ${selected.id}: ${formatError(error)}`,
       data: { checkpoint: summarizeCheckpoint(selected) },
     };
   }
 
+  if (selected.evidence) {
+    const branch = resolved.session.duelEvidence.branch + 1;
+    resolved.session.duelEvidence = { ...cloneJson(selected.evidence), branch };
+  }
   selected.restoredAt = new Date().toISOString();
   selected.updatedAt = selected.restoredAt;
   syncCheckpointMetadata(resolved.session, store);
@@ -197,7 +214,7 @@ function saveCheckpointInternal(session, runner, options) {
 
   let state;
   try {
-    state = cloneRunnerState(runner.saveState(`agent.${options.kind}.checkpoint`));
+    state = cloneRunnerState(options.state ?? runner.saveState(`agent.${options.kind}.checkpoint`));
   } catch (error) {
     return { ok: false, error: `Failed to save checkpoint state: ${formatError(error)}` };
   }
@@ -213,11 +230,18 @@ function saveCheckpointInternal(session, runner, options) {
     updatedAt: now,
     restoredAt: existing?.restoredAt ?? null,
     state,
-    runnerConfig: captureRunnerConfig(runner),
-    summary: captureRunnerSummary(runner),
+    runner: new WeakRef(runner),
+    generation: session.duelEvidence?.generation ?? null,
+    resourceVersion: runner.resourceVersion ?? null,
+    evidence: cloneJson(session.duelEvidence),
+    summary: { ...(options.summary ?? captureRunnerSummary(runner)), ...(options.historyLength === undefined ? {} : { historyLength: options.historyLength }) },
   };
 
   store.checkpoints.set(id, checkpoint);
+  const automatic = [...store.checkpoints.values()].filter(entry => entry.kind === 'auto');
+  for (const old of automatic.slice(0, Math.max(0, automatic.length - MAX_AUTOMATIC_CHECKPOINTS))) {
+    store.checkpoints.delete(old.id);
+  }
   syncCheckpointMetadata(session, store);
 
   return {
@@ -348,6 +372,8 @@ function summarizeCheckpoint(checkpoint) {
     createdAt: checkpoint.createdAt,
     updatedAt: checkpoint.updatedAt,
     restoredAt: checkpoint.restoredAt ?? null,
+    generation: checkpoint.generation,
+    resourceVersion: checkpoint.resourceVersion,
     ...checkpoint.summary,
   };
 }
@@ -361,76 +387,6 @@ function captureRunnerSummary(runner) {
     terminal: Boolean(decision.terminal),
     actionCount: Array.isArray(decision.actions) ? decision.actions.length : null,
   };
-}
-
-/** @param {Record<string, unknown>} runner */
-function captureRunnerConfig(runner) {
-  return {
-    seed: cloneBinaryAware(runner.seed, new WeakMap()),
-    seedSequence: cloneBinaryAware(runner.seedSequence, new WeakMap()),
-    yrpVersion: cloneBinaryAware(runner.yrpVersion, new WeakMap()),
-    drawCount: cloneBinaryAware(runner.drawCount, new WeakMap()),
-    playerDeck: cloneBinaryAware(runner.playerDeck, new WeakMap()),
-    opponentDeck: cloneBinaryAware(runner.opponentDeck, new WeakMap()),
-    playerOpening: cloneBinaryAware(runner.playerOpening, new WeakMap()),
-    opponentOpening: cloneBinaryAware(runner.opponentOpening, new WeakMap()),
-    playerDeckInstances: cloneBinaryAware(runner.playerDeckInstances, new WeakMap()),
-  };
-}
-
-/**
- * @param {Record<string, unknown>} runner
- * @param {unknown} configValue
- */
-function restoreRunnerConfig(runner, configValue) {
-  const config = asRecord(configValue);
-  let needsRebuild = false;
-  if ('seed' in config) runner.seed = cloneBinaryAware(config.seed, new WeakMap());
-  if ('seedSequence' in config) runner.seedSequence = cloneBinaryAware(config.seedSequence, new WeakMap());
-  if ('yrpVersion' in config) {
-    runner.yrpVersion = cloneBinaryAware(config.yrpVersion, new WeakMap());
-    needsRebuild = true;
-  }
-  if ('drawCount' in config) {
-    runner.drawCount = cloneBinaryAware(config.drawCount, new WeakMap());
-    needsRebuild = true;
-  }
-  if ('playerDeck' in config) {
-    runner.playerDeck = cloneBinaryAware(config.playerDeck, new WeakMap());
-    needsRebuild = true;
-  }
-  if ('opponentDeck' in config) {
-    runner.opponentDeck = cloneBinaryAware(config.opponentDeck, new WeakMap());
-    needsRebuild = true;
-  }
-  if ('playerOpening' in config) {
-    runner.playerOpening = cloneBinaryAware(config.playerOpening, new WeakMap());
-    needsRebuild = true;
-  }
-  if ('opponentOpening' in config) {
-    runner.opponentOpening = cloneBinaryAware(config.opponentOpening, new WeakMap());
-    needsRebuild = true;
-  }
-  if ('playerDeckInstances' in config) runner.playerDeckInstances = cloneBinaryAware(config.playerDeckInstances, new WeakMap());
-  if (typeof runner.clearStatePool === 'function') runner.clearStatePool();
-  if (typeof runner.clearNativeSnapshotPool === 'function') runner.clearNativeSnapshotPool();
-
-  // When deck/opening/drawCount/yrpVersion changes, destroy live duel to prevent
-  // historyKey collision (different deck configs sharing same root history=[])
-  if (needsRebuild && runner.duel != null) {
-    if (typeof runner.duel.endDuel === 'function') {
-      try {
-        runner.duel.endDuel();
-      } catch {
-        // ignore
-      }
-    }
-    runner.duel = null;
-    runner.currentDecision = null;
-    if (typeof runner.setActionHistory === 'function') {
-      runner.setActionHistory([], '');
-    }
-  }
 }
 
 /**
@@ -483,27 +439,6 @@ function normalizePositiveInteger(value, fallback, max) {
   const number = Math.trunc(Number(value ?? fallback));
   if (!Number.isFinite(number) || number <= 0) return fallback;
   return Math.min(number, max);
-}
-
-/** @param {unknown} value */
-function getDecisionName(value) {
-  const decision = asRecord(value);
-  const message = asRecord(decision.message);
-  const constructorValue = message.constructor;
-  const constructorName = typeof constructorValue === 'function'
-    ? constructorValue.name
-    : asRecord(constructorValue).name;
-  return (
-    readNonEmptyString(decision.reason) ??
-    readNonEmptyString(decision.name) ??
-    readNonEmptyString(constructorName)
-  );
-}
-
-/** @param {unknown} value */
-function readNumber(value) {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
 }
 
 /** @param {unknown} value */

@@ -374,6 +374,11 @@ export class CardsDatabase {
     return card;
   }
 
+  /** @param {string} name */
+  findExactNameMatches(name) {
+    return this.statements.exactNameMatches.all(name).map(formatCardRow);
+  }
+
   /**
    * Search names only and return the best matching cards.
    *
@@ -537,6 +542,17 @@ export class LayeredCardsDatabase {
       candidates.push(card);
     }
     return candidates[0] ?? null;
+  }
+
+  /** @param {string} name */
+  findExactNameMatches(name) {
+    const matches = new Map();
+    for (const layer of this.layers) {
+      for (const card of layer.findExactNameMatches(name)) {
+        if (!matches.has(card.id)) matches.set(card.id, card);
+      }
+    }
+    return [...matches.values()];
   }
 
   /** @param {string} query @param {CardSearchOptions} [options] */
@@ -721,6 +737,12 @@ ${CARD_FROM_SQL}
 WHERE texts.name = ?
 ORDER BY datas.id
 LIMIT 1
+`),
+    exactNameMatches: db.prepare(`
+SELECT
+  ${CARD_SELECT_COLUMNS}
+${CARD_FROM_SQL}
+WHERE texts.name = ?
 `),
     byNameLike: db.prepare(`
 SELECT

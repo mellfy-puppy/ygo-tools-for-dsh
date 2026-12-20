@@ -1,6 +1,6 @@
 # YGO Tool Guide
 
-Use only the 14 YGO tools registered by the DeepSeek Harness plugin. Do not
+Use only the 15 YGO tools registered by the DeepSeek Harness plugin. Do not
 invoke backend modules, HTTP endpoints, shell commands, or temporary scripts
 during model decision work.
 
@@ -33,6 +33,8 @@ actions `clear` or `shutdown` with `confirm:true` only for explicit teardown.
   and builds model-readable context in one call.
 - `analyzeCombo`: `action:"parse"` normalizes an artifact; `action:"adapt"`
   compares it with the loaded deck.
+- `learnDeck`: actions `learn`, `list`, `get`, `activate`, and `delete`; extracts
+  semantic replay operations and saves a deck-bound Markdown skill.
 - `saveArtifact`: `action:"replay"` or `action:"route"`; use only for an
   explicitly requested file.
 - `manageEngineSession`: actions `status`, `clear`, and `shutdown`.

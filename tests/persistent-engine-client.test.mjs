@@ -231,3 +231,39 @@ test('readiness rejects a later protocol mismatch without another spawn', { time
   assert.equal(spawn.mock.callCount(), 1);
   assert.deepEqual(fixture.requests, ['/health', '/health']);
 });
+
+test('early host exit fails fast with exit status instead of waiting full startup timeout', { timeout: 5000 }, async (t) => {
+  const child = new EventEmitter();
+  child.unref = () => {};
+  const spawn = interceptSpawn(t, () => {
+    queueMicrotask(() => {
+      child.emit('spawn');
+      setTimeout(() => child.emit('exit', 1, null), 20);
+    });
+    return child;
+  });
+  const fixture = await serve(t, (_request, response) => send(response, { ...healthy, ok: false, error: 'starting' }));
+  const started = performance.now();
+  await assert.rejects(fixture.client({ startupTimeoutMs: 10000 }).execute({}), /exited before ready.*code=1/);
+  assert.ok(performance.now() - started < 1500);
+  assert.equal(spawn.mock.callCount(), 1);
+  assert.equal(child.listenerCount('exit'), 0);
+});
+
+test('concurrent cold starts share one spawn until readiness finishes', { timeout: 5000 }, async (t) => {
+  const child = new EventEmitter();
+  child.unref = () => {};
+  let polls = 0;
+  const spawn = interceptSpawn(t, () => { queueMicrotask(() => child.emit('spawn')); return child; });
+  const fixture = await serve(t, (request, response) => {
+    if (request.url === '/execute') return send(response, { ok: true, shared: true });
+    polls += 1;
+    send(response, polls >= 3 ? healthy : { ...healthy, ok: false, error: 'warming' });
+  });
+  const client = fixture.client();
+  const [first, second] = await Promise.all([client.execute({ name: 'a' }), client.execute({ name: 'b' })]);
+  assert.deepEqual(first, { ok: true, shared: true });
+  assert.deepEqual(second, { ok: true, shared: true });
+  assert.equal(spawn.mock.callCount(), 1);
+  assert.equal(child.listenerCount('exit'), 0);
+});

@@ -78,6 +78,7 @@ export function getCardEffect(contextOrInput, options = {}) {
         sameNameIds: findSameNameIds(cardsDb, card),
         deck,
         cardsDb,
+        dataOptions: asRecord(contextOrInput).dataOptions,
       }),
     };
   } catch (error) {
@@ -106,7 +107,7 @@ export function searchCards(contextOrInput, options = {}) {
     const deck = readSessionDeck(contextOrInput, options);
     const expandedQueries = expandSearchQueries(search.query, search.mode);
     const cards = executeCardSearch(cardsDb, search, expandedQueries);
-    const summaries = cards.map((card) => formatCardSearchSummary(card, expandedQueries, { deck, cardsDb }));
+    const summaries = cards.map((card) => formatCardSearchSummary(card, expandedQueries, { deck, cardsDb, dataOptions: asRecord(contextOrInput).dataOptions }));
     const currentDeck = deck
       ? {
           deckLoaded: true,
@@ -178,8 +179,8 @@ function formatCardEffect(card, meta) {
       returnedFirst: meta.sameNameIds.length > 1 && meta.sameNameIds[0] === card.id,
     },
     currentDeck: buildCurrentDeckMembership(card, meta.deck, meta.cardsDb),
-    banlistStatus: formatBanlistStatus(card),
-    scriptStatus: formatScriptStatus(card),
+    banlistStatus: formatBanlistStatus(card, meta.dataOptions),
+    scriptStatus: formatScriptStatus(card, meta.dataOptions),
   };
 }
 
@@ -262,8 +263,8 @@ function formatCardSearchSummary(card, queries, meta) {
     level: card.level,
     effectSnippet: buildEffectSnippet(card, queries),
     currentDeck: buildCurrentDeckMembership(card, meta.deck, meta.cardsDb),
-    banlistStatus: formatBanlistStatus(card),
-    scriptStatus: formatScriptStatus(card),
+    banlistStatus: formatBanlistStatus(card, meta.dataOptions),
+    scriptStatus: formatScriptStatus(card, meta.dataOptions),
   };
 }
 
@@ -583,7 +584,7 @@ function getSharedCardsDb(dbPaths) {
   const cacheKey = JSON.stringify(dbPaths);
   if (sharedCardsDb?.cacheKey === cacheKey) return sharedCardsDb.db;
 
-  if (sharedCardsDb?.db.close) sharedCardsDb.db.close();
+  closeSharedCardsDatabase();
   sharedCardsDb = {
     cacheKey,
     db: openCardsDatabase(dbPaths.length > 0 ? { dbPaths } : {}),
@@ -665,8 +666,8 @@ function asRecord(value) {
 }
 
 /** @param {CardRecord} card */
-function formatBanlistStatus(card) {
-  const status = getBanStatusForCardSync(card);
+function formatBanlistStatus(card, options) {
+  const status = getBanStatusForCardSync(card, options);
   if (!status) return null;
   return {
     id: status.id,
@@ -681,8 +682,8 @@ function formatBanlistStatus(card) {
 }
 
 /** @param {CardRecord} card */
-function formatScriptStatus(card) {
-  const status = getCardScriptStatusSync(card);
+function formatScriptStatus(card, options) {
+  const status = getCardScriptStatusSync(card, options);
   if (!status) return null;
   return {
     id: status.id,

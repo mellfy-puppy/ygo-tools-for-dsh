@@ -5,7 +5,10 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import Tools, { defineTool } from '@deepseek-ai/dsh-tools';
+import * as NativeToolRegistryPlugin from '@deepseek-ai/dsh-tool-registry-native';
 import Skills from '@deepseek-ai/dsh-skill';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjections from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import plugin, { resolvePluginConfig } from '../lib/index.js';
 import { PUBLIC_TOOL_NAMES } from '../skill/backend/tool-schemas.mjs';
@@ -36,19 +39,23 @@ async function harness(t, handle = () => ({ ok: true, data: {} })) {
     server.closeAllConnections();
     await new Promise((done) => server.close(done));
   });
+  await ctx.plugin(SessionData, {});
+  await ctx.plugin(SessionProjections, {});
   await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(Tools, { mode: 'native' });
+  await ctx.plugin(Tools, {});
+  await ctx.plugin(NativeToolRegistryPlugin, {});
   await ctx.plugin(Skills, {});
   const config = { engineAutoStart: false, enginePort: server.address().port };
   const fiber = await ctx.plugin(plugin, config);
   let call = 0;
-  const run = (name, args, agent = { id: 'agent-a', session: { id: 'session-a' } }, signal = new AbortController().signal) => ctx.tools.execute({
-    callId: `test-${++call}`,
-    name,
-    arguments: args,
-    agent,
-    signal,
-  });
+  const run = async (name, args, agent = { id: 'agent-a', session: { id: 'session-a' } }, signal = new AbortController().signal) => {
+    const batch = await ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: `test-${++call}`, name, arguments: JSON.stringify(args) }],
+      agent,
+      signal,
+    });
+    return batch.results[0].result;
+  };
   return { ctx, fiber, config, requests, run };
 }
 

@@ -17,11 +17,9 @@ export function createPersistentEngineServer(options = {}) {
   let closing = false;
   let server;
   const host = createModelToolHost(options.backendConfig ?? {}, {
-    onShutdown() {
-      closing = true;
-      server?.close(() => {
-        if (options.exitOnShutdown === true) process.exit(0);
-      });
+    async onShutdown() {
+      await close();
+      if (options.exitOnShutdown === true) process.exit(0);
     },
   });
 
@@ -48,6 +46,7 @@ export function createPersistentEngineServer(options = {}) {
         });
       }
       if (request.method === 'POST' && request.url === '/execute') {
+        if (closing) return sendJson(response, 503, { ok: false, code: 'HOST_SHUTTING_DOWN', error: 'The engine host is shutting down.' });
         const body = await readJsonBody(request);
         const result = await host.execute(body.call ?? body, { sessionId: body.sessionId });
         return sendJson(response, 200, result);
@@ -62,6 +61,16 @@ export function createPersistentEngineServer(options = {}) {
     }
   });
 
+  let closePromise;
+  function close() {
+    closing = true;
+    return closePromise ??= (async () => {
+      await host.clearSessions();
+      if (!server.listening) return;
+      await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    })();
+  }
+
   return {
     host,
     server,
@@ -75,11 +84,7 @@ export function createPersistentEngineServer(options = {}) {
         resolve({ hostname, port, startedAt, pid: process.pid });
       });
     }),
-    close: () => new Promise((resolve, reject) => {
-      for (const sessionId of host.listSessions()) host.deleteSession(sessionId);
-      if (!server.listening) return resolve();
-      server.close((error) => error ? reject(error) : resolve());
-    }),
+    close,
   };
 }
 

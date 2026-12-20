@@ -1,15 +1,16 @@
 // @ts-check
 
 import { openCardsDatabase } from '../database/cards-db.js';
+import { getDecisionName } from './state-tools.js';
+import { deckFingerprint } from '../../../backend/deck-learning.mjs';
 
-const SESSION_DECK_KEY = 'currentDeck';
+const OWN_DECK_SOURCE = /(?:从|自)(?:我方(?:的)?|自己的)(?:主|额外)?(?:卡|牌)组|(?:my|our|own) (?:main |extra )?deck/i;
 const VERIFIED_CLAIM_PATTERN = /引擎实测|实机验证|实际可打出|已验证|最优路线|终场一览|路线报告/;
 const ENGINE_CLAIM_PATTERN = /引擎实测|实机验证|实际可打出/;
 const COMPLETED_ROUTE_CLAIM_PATTERN = /引擎实测|实机验证|实际可打出|已验证|最优路线|终场一览|路线报告|已保存|\.yrp|录像|完整推导|路线已|核心验证|单卡展开|展开路线|推导完成|完成路线/;
-const EXECUTION_VERB_PATTERN = /检索|发动|苏生|召唤|特召|通常召唤|超量|链接|盖放|送墓|加入手牌|上场|取除素材|位于|场上|墓地|手牌/;
-const NEGATIVE_OR_HYPOTHETICAL_PATTERN = /不可达|无法|不能|未能|没有|不在|至少需要|额外|补卡|方案|假设|如果|建议|例如/;
+const NEGATIVE_OR_HYPOTHETICAL_PATTERN = /不可达|无法|不能|未能|没有|不在|至少需要|补卡|方案|假设|如果|建议|例如/;
 const HYPOTHETICAL_HEADING_PATTERN = /补卡|方案|假设|建议|改进|至少需要|如果/;
-const QUOTED_NAME_PATTERN = /[「《“"]([^」》”"]{2,60})[」》”"]/g;
+const OWN_DECK_CARD_PATTERN = /(?:从|自)(?:我方(?:的)?|自己的)(?:主|额外)?(?:卡|牌)组\s*(?:检索|抽取|抽出|抽到|送墓|送去墓地|特殊召唤|特召|拿出|选择|加入手牌)\s*[「《“"]([^」》”"]{2,60})[」》”"]/g;
 
 /** @type {{ dbPath: string, db: ReturnType<typeof openCardsDatabase> } | null} */
 let sharedCardsDb = null;
@@ -31,11 +32,17 @@ export function validateVerifiedRouteReport(context, content) {
   const errors = [];
   const warnings = [];
   const evidence = collectToolEvidence(session);
-  const deck = readSessionDeck(session);
+  const structured = asRecord(session.duelEvidence);
+  const runner = asRecord(session.runner);
+  const versionMatches = runner.resourceVersion == null || runner.resourceVersion === asRecord(context).resourceVersion;
+  const deck = asRecord(context).activeDeck ?? readSessionDeck(session);
+  const evidenceMatches = !session.duelEvidence || Boolean(session.runner &&
+    (structured.resourceVersion === (runner.resourceVersion ?? null)) &&
+    (!structured.deckId || (deck && structured.deckId === deckFingerprint(deck))));
   const pendingDecision = readBlockingPendingDecision(session);
 
-  if (ENGINE_CLAIM_PATTERN.test(text) && evidence.engineAdvanceCount === 0) {
-    errors.push('Report claims an engine-tested route, but this session has no successful executeAction or simulateActions tool result.');
+  if (ENGINE_CLAIM_PATTERN.test(text) && (evidence.engineAdvanceCount === 0 || !evidenceMatches)) {
+    errors.push('Report claims an engine-tested route, but the current duel branch has no successful executeAction tool result.');
   }
 
   if (pendingDecision && COMPLETED_ROUTE_CLAIM_PATTERN.test(text)) {
@@ -47,7 +54,15 @@ export function validateVerifiedRouteReport(context, content) {
   }
 
   if (deck && VERIFIED_CLAIM_PATTERN.test(text)) {
-    const unavailableMentions = findUnavailableExecutedCardMentions(text, deck, resolveCardsDb(context));
+    const deckIds = new Set([...deck.main, ...deck.extra]);
+    for (const card of evidenceMatches ? arrayValue(structured.cards) : []) {
+      const id = Number(card.id);
+      if (card.source === 'playerDeck' && !deckIds.has(id)) {
+        errors.push(`Committed action refers to a card outside the active player deck: ${id}.`);
+      }
+    }
+    const unavailableMentions = versionMatches && OWN_DECK_SOURCE.test(text)
+      ? findUnavailableExecutedCardMentions(text, deck, resolveCardsDb(context), structured.cards, asRecord(context).cardIdMigrations) : [];
     for (const mention of unavailableMentions) {
       errors.push(`Verified route mentions unavailable card "${mention.name}" in an executed step: ${mention.line.trim()}`);
     }
@@ -76,7 +91,7 @@ function buildValidationError(errors) {
  * @param {{ main: number[], extra: number[], side: number[] }} deck
  * @param {ReturnType<typeof openCardsDatabase>} cardsDb
  */
-function findUnavailableExecutedCardMentions(text, deck, cardsDb) {
+function findUnavailableExecutedCardMentions(text, deck, cardsDb, structuredCards, migrations) {
   const legalDeckIds = new Set([...deck.main, ...deck.extra]);
   const lines = text.split(/\r?\n/);
   const findings = [];
@@ -89,16 +104,17 @@ function findUnavailableExecutedCardMentions(text, deck, cardsDb) {
     }
 
     if (inHypotheticalSection) continue;
-    if (!EXECUTION_VERB_PATTERN.test(line)) continue;
-    if (NEGATIVE_OR_HYPOTHETICAL_PATTERN.test(line)) continue;
+    if (NEGATIVE_OR_HYPOTHETICAL_PATTERN.test(line) || /对手|对方|衍生物|opponent|token/i.test(line)) continue;
 
-    QUOTED_NAME_PATTERN.lastIndex = 0;
-    for (const match of line.matchAll(QUOTED_NAME_PATTERN)) {
+    for (const match of line.matchAll(OWN_DECK_CARD_PATTERN)) {
       const name = match[1].trim();
-      const card = safeGetCardByName(cardsDb, name);
+      if (arrayValue(structuredCards).some(card => card.name === name)) continue;
+      const card = exactUnambiguousCard(cardsDb, name);
       if (!card) continue;
       const id = Number(card.id);
-      if (!Number.isSafeInteger(id) || legalDeckIds.has(id)) continue;
+      if (!Number.isSafeInteger(id) || legalDeckIds.has(id) || legalDeckIds.has(Number(card.alias)) ||
+          legalDeckIds.has(migrations?.get(id)?.newId) ||
+          [...legalDeckIds].some(deckId => migrations?.get(deckId)?.newId === id)) continue;
       findings.push({ id, name: card.name ?? name, line });
     }
   }
@@ -108,6 +124,15 @@ function findUnavailableExecutedCardMentions(text, deck, cardsDb) {
 
 /** @param {unknown} session */
 function collectToolEvidence(session) {
+  const structured = asRecord(session.duelEvidence);
+  if (Number.isInteger(structured.generation)) {
+    const committed = structured.committed ?? 0;
+    return {
+      generation: structured.generation, branch: structured.branch, deckId: structured.deckId,
+      resourceVersion: structured.resourceVersion, successfulExecuteAction: committed,
+      simulatedActions: structured.simulated ?? 0, engineAdvanceCount: committed,
+    };
+  }
   const toolNamesById = new Map();
   let successfulExecuteAction = 0;
   let successfulSimulateActions = 0;
@@ -124,7 +149,8 @@ function collectToolEvidence(session) {
         const id = readNonEmptyString(record.tool_use_id);
         const name = id ? toolNamesById.get(id) : null;
         const result = parseToolResult(record.content);
-        if (!name || asRecord(result).ok === false) continue;
+        if (!name || record.is_error === true || result?.is_error === true || result?.ok !== true || result.result?.ok === false) continue;
+        if (id) toolNamesById.delete(id);
         if (name === 'executeAction') successfulExecuteAction += 1;
         if (name === 'simulateActions') successfulSimulateActions += 1;
         if (name === 'resetGame') successfulResetGame += 1;
@@ -142,7 +168,8 @@ function collectToolEvidence(session) {
 
 /** @param {unknown} value */
 function parseToolResult(value) {
-  const text = readNonEmptyString(value);
+  if (isRecord(value)) return value;
+  const text = readNonEmptyString(Array.isArray(value) && value.length === 1 ? value[0]?.text : value);
   if (!text) return null;
   try {
     return JSON.parse(text);
@@ -167,7 +194,7 @@ function resolveCardsDb(context) {
   const dbPath = readNonEmptyString(record.dbPath) ?? '<default>';
   const cacheKey = dbPaths ? JSON.stringify(dbPaths) : dbPath;
   if (sharedCardsDb?.dbPath === cacheKey) return sharedCardsDb.db;
-  if (sharedCardsDb?.db.close) sharedCardsDb.db.close();
+  closeSharedCardsDatabase();
   sharedCardsDb = {
     dbPath: cacheKey,
     db: dbPaths ? openCardsDatabase({ dbPaths }) : openCardsDatabase(dbPath === '<default>' ? {} : { dbPath }),
@@ -186,12 +213,14 @@ function readPathArray(value) {
  * @param {ReturnType<typeof openCardsDatabase>} cardsDb
  * @param {string} name
  */
-function safeGetCardByName(cardsDb, name) {
-  try {
-    return cardsDb.getByName(name);
-  } catch {
-    return null;
-  }
+function exactUnambiguousCard(cardsDb, name) {
+  const matches = cardsDb?.findExactNameMatches?.(name) ?? [];
+  return matches.length === 1 && !(Number(matches[0].type) & 0x4000) ? matches[0] : null;
+}
+
+export function closeSharedCardsDatabase() {
+  sharedCardsDb?.db.close();
+  sharedCardsDb = null;
 }
 
 /** @param {unknown} value */
@@ -210,7 +239,7 @@ function resolveSession(context) {
 
 /** @param {unknown} session */
 function readSessionDeck(session) {
-  const deck = asRecord(asRecord(session).metadata)[SESSION_DECK_KEY];
+  const deck = session.runner?.playerDeck ?? session.metadata?.currentDeck;
   if (!Array.isArray(asRecord(deck).main) || !Array.isArray(asRecord(deck).extra)) return null;
   return {
     main: normalizeCardIds(asRecord(deck).main),
@@ -221,16 +250,13 @@ function readSessionDeck(session) {
 
 /** @param {unknown} session */
 function readBlockingPendingDecision(session) {
-  const decision = asRecord(asRecord(asRecord(session).runner).currentDecision);
-  if (!decision || decision.terminal === true) return null;
+  const runner = asRecord(session.runner);
+  const decision = asRecord(runner.currentDecision);
+  if (decision.terminal === true || (runner.duelBackend?.startsWith('ygopro2') && runner.decisionReady !== true)) return null;
   const actions = Array.isArray(decision.actions) ? decision.actions : [];
   if (actions.length === 0) return null;
 
-  const name = readNonEmptyString(decision.messageName) ??
-    readNonEmptyString(asRecord(asRecord(decision.message).constructor).name) ??
-    readNonEmptyString(decision.name) ??
-    readNonEmptyString(decision.reason) ??
-    'unknown';
+  const name = getDecisionName(decision) ?? 'unknown';
   if (/SelectIdleCmd/i.test(name)) return null;
   if (actions.every(isPhaseLikeAction)) return null;
 

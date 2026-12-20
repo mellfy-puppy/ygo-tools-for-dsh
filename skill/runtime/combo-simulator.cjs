@@ -26,7 +26,7 @@ const {
   _OcgcoreConstants,
 } = requireSkillDependency('koishipro-core.js');
 
-const appRequire = createRequire(path.join(process.cwd(), 'package.json'));
+const appRequire = createRequire(path.join(SCRIPT_DIR, 'package.json'));
 const koishiEntry = resolveSkillDependency('koishipro-core.js');
 const koishiRequire = createRequire(koishiEntry);
 
@@ -2060,6 +2060,7 @@ function formatMultiCardChoiceLabel(indexedCards, resolveName) {
 class DuelRunner {
   constructor(params) {
     this.wrapper = params.wrapper;
+    this.logger = params.logger === undefined ? console : params.logger;
     this.cardText = params.cardText;
     this.seed = params.seed >>> 0;
     this.seedSequence = Array.isArray(params.seedSequence) ? params.seedSequence.map((value) => value >>> 0) : [];
@@ -2146,9 +2147,9 @@ class DuelRunner {
   }
 
   init() {
-    if (this.tryRestoreCachedRootState()) return;
+    if (!this.config.disableRootSnapshotCache && this.tryRestoreCachedRootState()) return;
     this.rebuildFromHistory([]);
-    this.persistRootSnapshotCache();
+    if (!this.config.disableRootSnapshotCache) this.persistRootSnapshotCache();
   }
 
   setActionHistory(history, historyKey = null, options = {}) {
@@ -2608,7 +2609,7 @@ class DuelRunner {
           const forced = this.pickForcedReplayAction(this.currentDecision);
           if (!forced) break;
           if (process.env.COMBO_REPLAY_DEBUG === '1' && debugReplaySteps < 12) {
-            console.error('[replay-debug][forced]', this.currentDecision?.message?.constructor?.name, forced.label, typeof forced.intResponse === 'number' ? `i:${forced.intResponse}` : `b:${Buffer.from(forced.response ?? []).toString('hex')}`);
+            this.logger?.error('[replay-debug][forced]', this.currentDecision?.message?.constructor?.name, forced.label, typeof forced.intResponse === 'number' ? `i:${forced.intResponse}` : `b:${Buffer.from(forced.response ?? []).toString('hex')}`);
           }
           if (typeof forced.intResponse === 'number') {
             this.duel.setResponseInt(forced.intResponse);
@@ -2622,7 +2623,7 @@ class DuelRunner {
         if (this.currentDecision?.terminal) break;
         const action = this.resolveReplayAction(encoded, this.currentDecision);
         if (process.env.COMBO_REPLAY_DEBUG === '1' && debugReplaySteps < 12) {
-          console.error('[replay-debug][pick]', this.currentDecision?.message?.constructor?.name, encoded.label ?? '<no-label>', action?.label ?? '<none>', typeof action?.intResponse === 'number' ? `i:${action.intResponse}` : `b:${Buffer.from(action?.response ?? []).toString('hex')}`);
+          this.logger?.error('[replay-debug][pick]', this.currentDecision?.message?.constructor?.name, encoded.label ?? '<no-label>', action?.label ?? '<none>', typeof action?.intResponse === 'number' ? `i:${action.intResponse}` : `b:${Buffer.from(action?.response ?? []).toString('hex')}`);
           debugReplaySteps += 1;
         }
         if (typeof action.intResponse === 'number') {
@@ -2938,7 +2939,7 @@ class DuelRunner {
       return true;
     } catch (err) {
       if (process.env.COMBO_DELTA_RESTORE_DIAG === '1') {
-        console.error(
+        this.logger?.error(
           `[modern-snapshot-restore-failed] memory=${metadata?.memoryByteLength ?? 0} history=${this.actionHistory.length} skipAdvance=${!!options.skipAdvance} error=${err?.message ?? String(err)}`,
         );
       }
@@ -3054,7 +3055,7 @@ class DuelRunner {
       endProfileTimer('restoreCompressedModernSnapshotInPlace', startedAt);
       return true;
     } catch (err) {
-      console.error(
+      this.logger?.error(
         `[search-delta-restore-inplace-failed] currentKey=${currentKey || '<root>'} targetPages=${targetPages.size} touched=${touchedOffsets.size} history=${this.actionHistory.length} decision=${formatDebugDecision(this.currentDecision)}`,
       );
       throw err;
@@ -3087,7 +3088,7 @@ class DuelRunner {
         : this.advanceUntilDecision();
       return true;
     } catch (err) {
-      console.error(
+      this.logger?.error(
         `[search-delta-restore-root-failed] pageCount=${Math.ceil((snapshotEntry.pageOffsets?.length ?? 0))} history=${this.actionHistory.length} decision=${formatDebugDecision(this.currentDecision)}`,
       );
       throw err;
@@ -3117,7 +3118,7 @@ class DuelRunner {
       recordProfileEvent('restoreCompressedModernSnapshot.path.inPlace.miss');
     } catch (err) {
       recordProfileEvent('restoreCompressedModernSnapshot.path.inPlace.error');
-      console.error(
+      this.logger?.error(
         `[search-delta-restore-inplace-recoverable] targetKey=${targetKey || '<root>'} error=${err?.message ?? String(err)}`,
       );
     }
@@ -3129,7 +3130,7 @@ class DuelRunner {
       recordProfileEvent('restoreCompressedModernSnapshot.path.root.miss');
     } catch (err) {
       recordProfileEvent('restoreCompressedModernSnapshot.path.root.error');
-      console.error(
+      this.logger?.error(
         `[search-delta-restore-root-recoverable] targetKey=${targetKey || '<root>'} error=${err?.message ?? String(err)}`,
       );
     }
@@ -3154,17 +3155,17 @@ class DuelRunner {
       return restoredFromMemory;
     } catch (err) {
       recordProfileEvent('restoreCompressedModernSnapshot.path.memory.error');
-      console.error(
+      this.logger?.error(
         `[search-delta-restore-fallback-failed] targetKey=${targetKey || '<root>'} memory=${snapshotEntry.metadata?.memoryByteLength ?? 0} history=${this.actionHistory.length} decision=${formatDebugDecision(this.currentDecision)}`,
       );
-      console.error(
+      this.logger?.error(
         `[search-delta-restore-fallback-recoverable] targetKey=${targetKey || '<root>'} error=${err?.message ?? String(err)}`,
       );
       return false;
     }
     finally {
       if (process.env.COMBO_DELTA_RESTORE_DIAG === '1') {
-        console.error(
+        this.logger?.error(
           `[delta-restore-fallback-finished] targetKey=${targetKey || '<root>'} memory=${snapshotEntry.metadata?.memoryByteLength ?? 0} history=${this.actionHistory.length}`,
         );
       }
@@ -3182,7 +3183,7 @@ class DuelRunner {
           return true;
         }
       } catch (err) {
-        console.error(
+        this.logger?.error(
           `[search-root-snapshot-inplace-fallback] currentKey=${currentKey || '<root>'} error=${err?.message ?? String(err)}`,
         );
       }
@@ -3326,7 +3327,7 @@ class DuelRunner {
       }
       return state;
     } catch (err) {
-      console.error(
+      this.logger?.error(
         `[search-save-state-failed] history=${this.actionHistory.length} decision=${formatDebugDecision(this.currentDecision)}`,
       );
       throw err;
@@ -3367,7 +3368,7 @@ class DuelRunner {
           try {
             restoredRootSnapshot = this.restoreModernRootSnapshot(restoreOptions);
           } catch (err) {
-            console.error(
+            this.logger?.error(
               `[search-root-snapshot-restore-fallback] error=${err?.message ?? String(err)}`,
             );
           }
@@ -3381,7 +3382,7 @@ class DuelRunner {
         try {
           restoredFromSnapshot = this.tryRestoreNativeSnapshotFromPool(targetKey, restoreOptions);
         } catch (err) {
-          console.error(
+          this.logger?.error(
             `[search-snapshot-restore-fallback] targetHistory=${history.length} targetKey=${targetKey || '<root>'} error=${err?.message ?? String(err)}`,
           );
         }
@@ -3398,7 +3399,7 @@ class DuelRunner {
       this.rebuildFromHistory(this.actionHistory.slice(0, n));
     } catch (err) {
       const targetHistoryLength = Array.isArray(state?.history) ? state.history.length : Number(state?.historyLength ?? 0);
-      console.error(
+      this.logger?.error(
         `[search-restore-state-failed] currentHistory=${this.actionHistory.length} targetHistory=${targetHistoryLength} decision=${formatDebugDecision(this.currentDecision)}`,
       );
       throw err;
@@ -3448,7 +3449,7 @@ class DuelRunner {
         try {
           restoredPrefixSnapshot = this.tryRestoreNativeSnapshotFromPool(prefixSnapshot.historyKey);
         } catch (err) {
-          console.error(
+          this.logger?.error(
             `[search-rebuild-prefix-restore-fallback] prefix=${prefixSnapshot.length} total=${targetHistory.length} error=${err?.message ?? String(err)}`,
           );
         }
@@ -3461,7 +3462,7 @@ class DuelRunner {
           try {
             this.step(action);
           } catch (err) {
-            console.error(
+            this.logger?.error(
               `[search-rebuild-prefix-failed] prefix=${prefixSnapshot.length} index=${index} total=${targetHistory.length} msg=${this.currentDecision?.message?.constructor?.name ?? this.currentDecision?.reason ?? 'unknown'} action=${formatDebugAction(action)} history=${this.actionHistory.length}`,
             );
             throw err;
@@ -3478,7 +3479,7 @@ class DuelRunner {
             forceRecreate: true,
           });
         } catch (err) {
-          console.error(
+          this.logger?.error(
             `[search-rebuild-root-restore-fallback] total=${targetHistory.length} error=${err?.message ?? String(err)}`,
           );
         }
@@ -3504,7 +3505,7 @@ class DuelRunner {
         try {
           this.step(action);
         } catch (err) {
-          console.error(
+          this.logger?.error(
             `[search-rebuild-history-failed] index=${index} total=${targetHistory.length} msg=${this.currentDecision?.message?.constructor?.name ?? this.currentDecision?.reason ?? 'unknown'} action=${formatDebugAction(action)} history=${this.actionHistory.length}`,
           );
           throw err;
@@ -3536,7 +3537,7 @@ class DuelRunner {
           this.shouldLogSearchDecisions() ||
           process.env.COMBO_LOG_RECOVERED_STEP_FAILURES === '1'
         ) {
-          console.error(detail);
+          this.logger?.error(detail);
         }
         try {
           const previousHistory = this.actionHistory.slice(0, previousHistoryLength);
@@ -3702,8 +3703,13 @@ class DuelRunner {
             heapU8 instanceof Uint8Array
               ? heapU8.subarray(receivePtr, receivePtr + length)
               : copyHeap(receivePtr, length);
+          if (raw[0] === COMMON.MSG_RETRY) return { terminal: true, reason: 'MSG_RETRY_RAW', actions: [], engineError: true };
           let decisionResult = null;
           const scanResult = scanYgoProPayloadMessages(raw, (msg) => {
+            if (msg?.constructor?.name === 'YGOProMsgWin') {
+              decisionResult = { terminal: true, reason: 'MSG_WIN', actions: [] };
+              return true;
+            }
             const autoResponse = this.tryAutoRespondDecisionMessage(msg);
             if (autoResponse) {
               if (autoResponse.result) {
@@ -3724,6 +3730,7 @@ class DuelRunner {
             try {
               const parsedMessages = ygopro.YGOProMessages.getInstancesFromPayload(raw);
               for (const msg of parsedMessages) {
+                if (msg?.constructor?.name === 'YGOProMsgWin') return { terminal: true, reason: 'MSG_WIN', actions: [] };
                 const autoResponse = this.tryAutoRespondDecisionMessage(msg);
                 if (autoResponse) {
                   if (autoResponse.result) {
@@ -3747,14 +3754,7 @@ class DuelRunner {
             reason: 'STATUS_END',
             historyLength: this.actionHistory.length,
           });
-          return { terminal: true, reason: 'STATUS_END', actions: [] };
-        }
-        if (raw && raw.length > 0 && raw[0] === COMMON.MSG_RETRY) {
-          this.logDecisionWarning('decision-terminal', {
-            reason: 'MSG_RETRY_RAW',
-            historyLength: this.actionHistory.length,
-          });
-          return { terminal: true, reason: 'MSG_RETRY_RAW', actions: [] };
+          return { terminal: true, reason: 'STATUS_END', actions: [], engineError: true };
         }
       }
       this.logDecisionWarning('decision-terminal', {
@@ -3768,7 +3768,7 @@ class DuelRunner {
     }
   }
 
-  makeAction({ label, kind, response, intResponse, text }) {
+  makeAction({ label, kind, response, intResponse, text, cards }) {
     const normalizedResponse =
       typeof intResponse === 'number'
         ? undefined
@@ -3779,6 +3779,7 @@ class DuelRunner {
       response: normalizedResponse,
       intResponse,
       text,
+      ...(cards?.length ? { cards } : {}),
     };
   }
 
@@ -3844,7 +3845,8 @@ class DuelRunner {
 
   logDecisionDebug(message, detail = null) {
     if (!this.shouldLogSearchDecisions()) return;
-    logTerminal('info', 'decision-debug', message, detail);
+    if (this.logger === console) logTerminal('info', 'decision-debug', message, detail);
+    else this.logger?.info(message, detail);
   }
 
   logDecisionWarning(message, detail = null) {
@@ -3861,7 +3863,8 @@ class DuelRunner {
       }
       if (message === 'prepare-response-failed') return;
     }
-    logTerminal('warn', 'decision-debug', message, detail);
+    if (this.logger === console) logTerminal('warn', 'decision-debug', message, detail);
+    else this.logger?.warn(message, detail);
   }
 
   enumerateActions(msg, options = {}) {
@@ -3869,13 +3872,14 @@ class DuelRunner {
     const add = (action) => {
       if (action) actions.push(action);
     };
-    const addPrepared = (label, kind, prepare, text = '') => {
+    const addPrepared = (label, kind, prepare, text = '', cards = []) => {
       try {
         add(this.makeAction({
           label,
           kind,
           response: prepare(),
           text,
+          cards,
         }));
       } catch (err) {
         this.logDecisionWarning('prepare-response-failed', {
@@ -3887,6 +3891,13 @@ class DuelRunner {
       }
     };
     const cardName = (code) => this.cardText.getName(code);
+    const cardReference = card => {
+      const id = Number(card.code) >>> 0;
+      if (!id) return [];
+      const fromDeck = card.controller === 0 && [LOCATION_DECK, LOCATION_EXTRA].includes(card.location) &&
+        (this.playerDeck.main.includes(id) || this.playerDeck.extra.includes(id));
+      return [{ id, name: cardName(id), source: fromDeck ? 'playerDeck' : card.controller === 1 ? 'opponent' : 'field' }];
+    };
     // `location` is the card's current LOCATION_* so the mapping can reject effects from other zones.
     const effectDetails = (code, desc, location) => this.cardText.getEffectDetails(code, desc, { location });
     const effectLabel = (code, desc, location) => {
@@ -3912,6 +3923,7 @@ class DuelRunner {
       for (const card of msg.summonableCards ?? []) {
         add(this.makeAction({
           label: formatCardChoiceLabel('通常召唤', cardName(card.code), card),
+          cards: cardReference(card),
           kind: 'summon',
           response: msg.prepareResponse(IDLE_CMD.SUMMON, card),
           text: this.cardText.getDescription(card.code),
@@ -3920,6 +3932,7 @@ class DuelRunner {
       for (const card of msg.spSummonableCards ?? []) {
         add(this.makeAction({
           label: formatCardChoiceLabel('特殊召唤', cardName(card.code), card),
+          cards: cardReference(card),
           kind: 'spsummon',
           response: msg.prepareResponse(IDLE_CMD.SPSUMMON, card),
           text: this.cardText.getDescription(card.code),
@@ -3928,6 +3941,7 @@ class DuelRunner {
       for (const card of msg.reposableCards ?? []) {
         add(this.makeAction({
           label: formatCardChoiceLabel('改变表示', cardName(card.code), card),
+          cards: cardReference(card),
           kind: 'reposition',
           response: msg.prepareResponse(IDLE_CMD.REPOS, card),
           text: this.cardText.getDescription(card.code),
@@ -3936,6 +3950,7 @@ class DuelRunner {
       for (const card of msg.msetableCards ?? []) {
         add(this.makeAction({
           label: formatCardChoiceLabel('盖放怪兽', cardName(card.code), card),
+          cards: cardReference(card),
           kind: 'set',
           response: msg.prepareResponse(IDLE_CMD.MSET, card),
           text: this.cardText.getDescription(card.code),
@@ -3944,6 +3959,7 @@ class DuelRunner {
       for (const card of msg.ssetableCards ?? []) {
         add(this.makeAction({
           label: formatCardChoiceLabel('盖放魔陷', cardName(card.code), card),
+          cards: cardReference(card),
           kind: 'set',
           response: msg.prepareResponse(IDLE_CMD.SSET, card),
           text: this.cardText.getDescription(card.code),
@@ -3952,6 +3968,7 @@ class DuelRunner {
       for (const card of msg.activatableCards ?? []) {
         add(this.makeAction({
           label: `${formatCardChoiceLabel('发动效果', cardName(card.code), card)}${effectLabel(card.code, card.desc, card.location)}`,
+          cards: cardReference(card),
           kind: 'activate',
           response: msg.prepareResponse(IDLE_CMD.ACTIVATE, card),
           text: effectText(card.code, card.desc, card.location),
@@ -3967,6 +3984,7 @@ class DuelRunner {
       for (const card of msg.activatableCards ?? []) {
         add(this.makeAction({
           label: `${formatCardChoiceLabel('战阶发动', cardName(card.code), card)}${effectLabel(card.code, card.desc, card.location)}`,
+          cards: cardReference(card),
           kind: 'activate',
           response: msg.prepareResponse(BATTLE_CMD.ACTIVATE, card),
           text: effectText(card.code, card.desc, card.location),
@@ -3975,6 +3993,7 @@ class DuelRunner {
       for (const card of msg.attackableCards ?? []) {
         add(this.makeAction({
           label: formatCardChoiceLabel('攻击', cardName(card.code), card),
+          cards: cardReference(card),
           kind: 'attack',
           response: msg.prepareResponse(BATTLE_CMD.ATTACK, card),
           text: '',
@@ -3990,6 +4009,7 @@ class DuelRunner {
       for (const chain of msg.chains ?? []) {
         add(this.makeAction({
           label: `${formatCardChoiceLabel('连锁发动', cardName(chain.code), chain)}${effectLabel(chain.code, chain.desc, chain.location)}`,
+          cards: cardReference(chain),
           kind: 'chain',
           response: msg.prepareResponse(chain),
           text: effectText(chain.code, chain.desc, chain.location),
@@ -3999,7 +4019,7 @@ class DuelRunner {
       if (def) add(this.makeAction({ label: '不连锁', kind: 'other', response: def, text: '' }));
     } else if (this.isMsgType(msg, 'SelectEffectYn')) {
       const text = effectText(msg.code, msg.desc, msg.location);
-      add(this.makeAction({ label: `发动[${cardName(msg.code)}]${effectLabel(msg.code, msg.desc, msg.location)}`, kind: 'activate', response: msg.prepareResponse(true), text }));
+      add(this.makeAction({ label: `发动[${cardName(msg.code)}]${effectLabel(msg.code, msg.desc, msg.location)}`, cards: cardReference(msg), kind: 'activate', response: msg.prepareResponse(true), text }));
       add(this.makeAction({ label: `不发动[${cardName(msg.code)}]`, kind: 'other', response: msg.prepareResponse(false), text: '' }));
     } else if (this.isMsgType(msg, 'SelectYesNo')) {
       add(this.makeAction({ label: '选择[是]', kind: 'yes', response: msg.prepareResponse(true), text: '' }));
@@ -4068,6 +4088,7 @@ class DuelRunner {
           add({
             ...this.makeAction({
               label: formatCardChoiceLabel('选择卡片', cardName(card.code), card),
+              cards: cardReference(card),
               kind: 'factorized_select_card_candidate',
               response: new Uint8Array(0),
               text: this.cardText.getDescription(card.code),
@@ -4106,6 +4127,7 @@ class DuelRunner {
               'other',
               () => msg.prepareResponse(toIndexResponses(pickedIndices)),
               pickedCards.map((c) => this.cardText.getDescription(c.code)).join(' '),
+              pickedCards.flatMap(cardReference),
             );
           }
         }
@@ -4145,6 +4167,7 @@ class DuelRunner {
           add({
             ...this.makeAction({
               label: formatCardChoiceLabel('选择祭品', cardName(card.code), card),
+              cards: cardReference(card),
               kind: 'factorized_select_card_candidate',
               response: new Uint8Array(0),
               text: this.cardText.getDescription(card.code),
@@ -4179,6 +4202,7 @@ class DuelRunner {
               'other',
               () => msg.prepareResponse(toIndexResponses(pickedIndices)),
               pickedCards.map((c) => this.cardText.getDescription(c.code)).join(' '),
+              pickedCards.flatMap(cardReference),
             );
           }
         }
@@ -4192,6 +4216,7 @@ class DuelRunner {
           'other',
           () => msg.prepareResponse(option),
           option.map((item) => `${cardName(item.card.code)}:${item.count}`).join(', '),
+          option.filter(item => item.count > 0).flatMap(item => cardReference(item.card)),
         );
       }
     } else if (this.isMsgType(msg, 'SelectSum')) {
@@ -4212,6 +4237,7 @@ class DuelRunner {
             'other',
             () => msg.prepareResponse(toIndexResponses(pickedIndices)),
             full.map((c) => `${cardName(c.code)}(${c.opParam ?? 0})`).join(' '),
+            full.flatMap(cardReference),
           );
         }
       }
@@ -4224,6 +4250,7 @@ class DuelRunner {
           'other',
           () => msg.prepareResponse(toIndexResponses(sortedIndices)),
           sortedCards.map((c) => cardName(c.code)).join(' -> '),
+          sortedCards.flatMap(cardReference),
         );
       }
       const def = msg.defaultResponse?.();
@@ -4256,6 +4283,7 @@ class DuelRunner {
           'other',
           () => msg.prepareResponse(makeIndexResponse(index)),
           this.cardText.getDescription(c.code),
+          cardReference(c),
         );
       }
       const selectedCount = unselectable.length;
@@ -4271,6 +4299,7 @@ class DuelRunner {
             'other',
             () => msg.prepareResponse(makeIndexResponse(selectable.length + index)),
             this.cardText.getDescription(c.code),
+          cardReference(c),
           );
         }
       }
@@ -4397,7 +4426,7 @@ class DuelRunner {
       };
       return snapshot;
     } catch (err) {
-      console.error(
+      this.logger?.error(
         `[search-capture-snapshot-failed] history=${this.actionHistory.length} decision=${formatDebugDecision(this.currentDecision)}`,
       );
       throw err;
@@ -4863,8 +4892,13 @@ class NativeRandomDuelRunner extends DuelRunner {
         if (length > 0) {
           this.nativeRuntime.getMessage(duel.duelPtr, duel.receiveBuffer);
           raw = duel.receiveBuffer.subarray(0, length);
+          if (raw[0] === COMMON.MSG_RETRY) return { terminal: true, reason: 'MSG_RETRY_RAW', actions: [], engineError: true };
           let decisionResult = null;
           const scanResult = scanYgoProPayloadMessages(raw, (msg) => {
+            if (msg?.constructor?.name === 'YGOProMsgWin') {
+              decisionResult = { terminal: true, reason: 'MSG_WIN', actions: [] };
+              return true;
+            }
             const autoResponse = this.tryAutoRespondDecisionMessage(msg, 'native');
             if (autoResponse) {
               if (autoResponse.result) {
@@ -4885,6 +4919,7 @@ class NativeRandomDuelRunner extends DuelRunner {
             try {
               const messages = ygopro.YGOProMessages.getInstancesFromPayload(raw);
               for (const msg of messages) {
+                if (msg?.constructor?.name === 'YGOProMsgWin') return { terminal: true, reason: 'MSG_WIN', actions: [] };
                 const autoResponse = this.tryAutoRespondDecisionMessage(msg, 'native');
                 if (autoResponse) {
                   if (autoResponse.result) {
@@ -4909,15 +4944,7 @@ class NativeRandomDuelRunner extends DuelRunner {
             historyLength: this.actionHistory.length,
             backend: 'native',
           });
-          return { terminal: true, reason: 'STATUS_END', actions: [] };
-        }
-        if (raw && raw.length > 0 && raw[0] === COMMON.MSG_RETRY) {
-          this.logDecisionWarning('decision-terminal', {
-            reason: 'MSG_RETRY_RAW',
-            historyLength: this.actionHistory.length,
-            backend: 'native',
-          });
-          return { terminal: true, reason: 'MSG_RETRY_RAW', actions: [] };
+          return { terminal: true, reason: 'STATUS_END', actions: [], engineError: true };
         }
       }
       this.logDecisionWarning('decision-terminal', {
@@ -4947,8 +4974,7 @@ async function createNativeRandomRuntime(cardsPath, scriptsRoot, options = {}) {
   const cardText = new CardTextResolver(db);
   const cardReader = SqljsCardReader(db);
   const cardPayloadCache = new Map();
-  const originalCwd = process.cwd();
-  process.chdir(scriptsRoot);
+  const readScript = DirScriptReader(path.resolve(scriptsRoot, 'script'), path.resolve(scriptsRoot));
 
   const DuelHandle = koffi.pointer('combo_native_duel_handle', koffi.opaque());
   const CardData = buildNativeCardDataType();
@@ -4986,7 +5012,6 @@ async function createNativeRandomRuntime(cardsPath, scriptsRoot, options = {}) {
     cardText,
     lib,
     ocgcoreDllPath,
-    originalCwd,
     scriptsRoot,
     createDuel: lib.func('create_duel', DuelHandle, ['uint32_t']),
     createDuelV2: lib.func('create_duel_v2', DuelHandle, ['void *']),
@@ -5005,7 +5030,14 @@ async function createNativeRandomRuntime(cardsPath, scriptsRoot, options = {}) {
     queryFieldInfo: lib.func('query_field_info', 'int32_t', [DuelHandle, 'void *']),
   };
 
-  runtime.defaultScriptReader = lib.symbol('default_script_reader', 'void *');
+  const ScriptReader = koffi.proto('void *combo_native_script_reader(const char *name, int32_t *length)');
+  const scriptCache = new Map();
+  runtime.scriptCallback = koffi.register((name, length) => {
+    if (!scriptCache.has(name)) scriptCache.set(name, readScript(name));
+    const bytes = scriptCache.get(name);
+    koffi.encode(length, 'int32_t', bytes?.length ?? 0);
+    return bytes ?? null;
+  }, koffi.pointer(ScriptReader));
   runtime.setScriptReader = lib.func('void set_script_reader(void *reader)');
   runtime.setCardReader = lib.func('void set_card_reader(combo_native_card_reader *reader)');
   runtime.setMessageHandler = lib.func('void set_message_handler(combo_native_message_handler *handler)');
@@ -5042,7 +5074,7 @@ async function createNativeRandomRuntime(cardsPath, scriptsRoot, options = {}) {
     return 0;
   }, 'combo_native_card_reader *');
   runtime.messageCallback = koffi.register(() => 0, 'combo_native_message_handler *');
-  runtime.setScriptReader(runtime.defaultScriptReader);
+  runtime.setScriptReader(runtime.scriptCallback);
   runtime.setCardReader(runtime.cardCallback);
   runtime.setMessageHandler(runtime.messageCallback);
   return runtime;
@@ -6549,12 +6581,27 @@ function searchTopLongestPaths(runner, opts) {
   return getExactSearchApi().searchTopLongestPathsExactSingle(runner, opts);
 }
 
-async function createRuntime(cardsPaths, scriptDirs) {
+function createVersionedScriptReader(dirs, readFile) {
+  return input => {
+    const name = input.replace(/\\/g, '/').replace(/^\.\/script\//, '').replace(/^\//, '');
+    if (!/\.lua$/i.test(name)) return null;
+    for (const dir of dirs) {
+      for (const prefix of ['', 'specials/', 'expansions/script/', 'script/']) {
+        const bytes = readFile(path.resolve(dir, prefix + name));
+        if (bytes) return bytes;
+      }
+    }
+    return null;
+  };
+}
+
+async function createRuntime(cardsPaths, scriptDirs, readScriptFile) {
   if (typeof initSqlJs !== 'function') {
     throw new Error('sql.js 初始化函数不可用');
   }
   const SQL = await initSqlJs();
-  const resolvedCardsPaths = Array.isArray(cardsPaths) ? cardsPaths : [cardsPaths];
+  const resolvedCardsPaths = (Array.isArray(cardsPaths) ? cardsPaths : [cardsPaths]).filter(file => fs.existsSync(file));
+  if (!resolvedCardsPaths.length) throw new Error('No readable card database was found.');
   const dbs = resolvedCardsPaths.map((cardsPath) => new SQL.Database(fs.readFileSync(cardsPath)));
   const cardText = new CardTextResolver(dbs);
 
@@ -6566,7 +6613,7 @@ async function createRuntime(cardsPaths, scriptDirs) {
     engineMessages.push({ type, message: String(message ?? '') });
     if (engineMessages.length > 100) engineMessages.shift();
   }, true);
-  wrapper.setScriptReader(DirScriptReader(...scriptDirs), true);
+  wrapper.setScriptReader(readScriptFile ? createVersionedScriptReader(scriptDirs, readScriptFile) : DirScriptReader(...scriptDirs), true);
   wrapper.setCardReader(SqljsCardReader(...dbs), true);
 
   return {
@@ -6728,6 +6775,7 @@ function renderProgressBar(nodes, maxNodes, currentDepth, terminalCount) {
 async function cleanupRuntime(runtime, runner) {
   if (runner) runner.destroyDuel();
   if (runtime?.kind === 'native-random') {
+    if (runtime.scriptCallback) koffi.unregister(runtime.scriptCallback);
     if (runtime.messageCallback) {
       try {
         koffi.unregister(runtime.messageCallback);
@@ -6752,13 +6800,6 @@ async function cleanupRuntime(runtime, runner) {
     if (runtime?.lib) {
       try {
         runtime.lib.unload();
-      } catch {
-        // ignore
-      }
-    }
-    if (runtime?.originalCwd) {
-      try {
-        process.chdir(runtime.originalCwd);
       } catch {
         // ignore
       }
@@ -6915,6 +6956,7 @@ async function createSearchContext(job) {
     maxBeamWidth: job.maxBeamWidth,
     maxActionsPerNode: job.maxActionsPerNode,
     factorizeLargeSelections: job.factorizeLargeSelections === true,
+    disableRootSnapshotCache: job.disableRootSnapshotCache === true,
     maxProcessPerStep: DEFAULT_OPTIONS.maxProcessPerStep,
     snapshotPoolSize: job.snapshotPoolSize,
     expandScriptKeywords: job.expandScriptKeywords,
@@ -6946,10 +6988,11 @@ async function createSearchContext(job) {
     return { runtime, runner };
   }
 
-  const runtime = await createRuntime(job.cardsPaths ?? job.cardsPath, job.scriptDirs);
+  const runtime = await createRuntime(job.cardsPaths ?? job.cardsPath, job.scriptDirs, job.readScriptFile);
   const runner = new DuelRunner({
     wrapper: runtime.wrapper,
     cardText: runtime.cardText,
+    logger: job.logger,
     seed: job.seed,
     seedSequence,
     yrpVersion: job.yrpVersion,
@@ -6963,7 +7006,8 @@ async function createSearchContext(job) {
     scoringRules: job.scoringRules,
     playerDeckInstances: job.playerDeckInstances,
   });
-  runner.init();
+  try { runner.init(); }
+  catch (error) { await cleanupRuntime(runtime, runner); throw error; }
   runner.engineMessages = runtime.engineMessages;
   removeDecisionScoringSurface(runner);
   return { runtime, runner };

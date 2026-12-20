@@ -1,3 +1,4 @@
+import { withSessionOperation } from './session.mjs';
 import { randomUUID } from 'node:crypto';
 import { createYgoBackend } from './factory.mjs';
 import {
@@ -14,6 +15,7 @@ export const HOST_CONTROL_TOOL_NAMES = Object.freeze([
 export function createModelToolHost(config = {}, hostOptions = {}) {
   const backend = createYgoBackend(config);
   const sessions = new Map();
+  let shuttingDown = false;
 
   function createSession(sessionId = randomUUID(), initial = {}) {
     const id = normalizeSessionId(sessionId);
@@ -85,6 +87,7 @@ export function createModelToolHost(config = {}, hostOptions = {}) {
         result,
       };
     }
+    if (shuttingDown) return { ok: false, code: 'HOST_SHUTTING_DOWN', error: 'The engine host is shutting down.' };
     const session = ensureSession(sessionId);
     const result = await executePublicTool(normalized.name, session, normalized.input);
     return {
@@ -115,16 +118,15 @@ export function createModelToolHost(config = {}, hostOptions = {}) {
     }
     if (action === 'clear') {
       const session = sessions.get(sessionId) ?? null;
-      if (session) disposeSession(session);
-      sessions.delete(sessionId);
+      await deleteSession(sessionId);
       return {
         ok: true,
         data: { action: 'clear-session', sessionId, existed: Boolean(session), remainingSessionCount: sessions.size },
       };
     }
+    shuttingDown = true;
     const clearedSessionCount = sessions.size;
-    for (const session of sessions.values()) disposeSession(session);
-    sessions.clear();
+    await clearSessions();
     const result = { ok: true, data: { action: 'shutdown-host', clearedSessionCount } };
     if (typeof hostOptions.onShutdown === 'function') setImmediate(() => hostOptions.onShutdown(result));
     return result;
@@ -161,24 +163,8 @@ export function createModelToolHost(config = {}, hostOptions = {}) {
           edit: 'editSessionDeck',
           export: 'exportSessionDeck',
         }[action]);
-      case 'resetGame': {
-        if (input.fixedOpening !== undefined && input.clearFixedOpening === true) {
-          return { ok: false, code: 'CONFLICTING_FIXED_OPENING', error: 'fixedOpening and clearFixedOpening cannot be used together.' };
-        }
-        let fixedOpeningResult = null;
-        if (input.fixedOpening !== undefined) {
-          fixedOpeningResult = await executeBackend('setFixedOpening', { cards: input.fixedOpening });
-        } else if (input.clearFixedOpening === true) {
-          fixedOpeningResult = await executeBackend('setFixedOpening', { clear: true, confirmUserRequestedClear: true });
-        }
-        if (fixedOpeningResult?.ok === false) return fixedOpeningResult;
-        const resetResult = await executeBackend('resetGame', withoutKeys(input, 'fixedOpening', 'clearFixedOpening'));
-        if (!fixedOpeningResult || resetResult?.ok === false) return resetResult;
-        return {
-          ...resetResult,
-          data: { ...asRecord(resetResult.data), fixedOpening: fixedOpeningResult.data },
-        };
-      }
+      case 'resetGame':
+        return executeBackend('resetGame', input);
       case 'observeDuel':
         return executeBackend(action === 'state' ? 'getCurrentState' : 'listActions');
       case 'manageCheckpoint':
@@ -248,6 +234,21 @@ export function createModelToolHost(config = {}, hostOptions = {}) {
       input_schema: getPublicToolInputSchema(name),
     }));
 
+  async function deleteSession(sessionId) {
+    const id = normalizeSessionId(sessionId);
+    const session = sessions.get(id);
+    if (!session) return false;
+    session.closing = true;
+    return session.closePromise ??= withSessionOperation(session, async () => {
+      await disposeSession(session);
+      return sessions.delete(id);
+    });
+  }
+
+  async function clearSessions() {
+    await Promise.all([...sessions.keys()].map(deleteSession));
+  }
+
   return {
     backend,
     sessions,
@@ -256,16 +257,8 @@ export function createModelToolHost(config = {}, hostOptions = {}) {
     getSession: (sessionId = 'default') => sessions.get(normalizeSessionId(sessionId)) ?? null,
     listSessions: () => [...sessions.keys()],
     hasSession: (sessionId) => sessions.has(normalizeSessionId(sessionId)),
-    deleteSession: (sessionId) => {
-      const id = normalizeSessionId(sessionId);
-      const session = sessions.get(id);
-      if (session) disposeSession(session);
-      return sessions.delete(id);
-    },
-    clearSessions: () => {
-      for (const session of sessions.values()) disposeSession(session);
-      sessions.clear();
-    },
+    deleteSession,
+    clearSessions,
     listTools: () => listToolSchemas(),
     execute,
   };
@@ -292,7 +285,8 @@ function summarizeEngineSession(session) {
   const metadata = asRecord(session.metadata);
   return {
     hasRunner: Boolean(session.runner),
-    duelBackend: readString(asRecord(session.runner).duelBackend) ?? readString(metadata.duelBackend) ?? null,
+    duelBackend: readString(session.runner?.duelBackend) ?? null,
+    roomId: session.runner?.getRoomInfo?.()?.roomId ?? null,
     ygoPro2Bridge: typeof asRecord(session.runner).getBridgeStatus === 'function'
       ? asRecord(session.runner).getBridgeStatus()
       : null,
@@ -302,15 +296,12 @@ function summarizeEngineSession(session) {
   };
 }
 
-function disposeSession(session) {
-  const runner = asRecord(session?.runner);
-  try {
-    if (typeof runner.destroyDuel === 'function') runner.destroyDuel();
-    else if (typeof asRecord(runner.duel).endDuel === 'function') asRecord(runner.duel).endDuel();
-  } catch {
-    // Clearing state must remain best-effort even after a native runner failure.
-  }
-  if (session && typeof session === 'object') session.runner = null;
+async function disposeSession(session) {
+  const runner = session.runner;
+  if (runner?.dispose) await runner.dispose();
+  else if (runner?.destroyDuel) await runner.destroyDuel();
+  else await runner?.duel?.endDuel?.();
+  session.runner = null;
 }
 
 export function normalizeToolCall(call) {

@@ -27,7 +27,7 @@ const DEFAULT_SNAPSHOT_POOL_SIZE = 1000;
 
 /** @typedef {{ main: number[], extra: number[], side: number[] }} ParsedDeck */
 /** @typedef {{ opening: number[], remain: number[], label?: string | null }} OpeningState */
-/** @typedef {{ deck?: string, cardsDb?: string, cardsDbs?: string[], scriptsDir?: string, scriptDirs?: string[], seed?: number, yrpVersion?: number, drawCount?: number, playerDeck?: ParsedDeck, opponentDeck?: ParsedDeck, playerOpening?: OpeningState, opponentOpening?: OpeningState, quiet?: boolean }} RunnerFactoryOptions */
+/** @typedef {{ deck?: string, cardsDb?: string, cardsDbs?: string[], scriptsDir?: string, scriptDirs?: string[], seed?: number, yrpVersion?: number, drawCount?: number, playerDeck?: ParsedDeck, opponentDeck?: ParsedDeck, playerOpening?: OpeningState, opponentOpening?: OpeningState, quiet?: boolean, logger?: typeof console | null, readScriptFile?: (path: string) => Buffer | null }} RunnerFactoryOptions */
 
 /**
  * Load deck from .ydk file
@@ -112,7 +112,8 @@ function normalizeCardCodes(values) {
  * @returns {Promise<any>}
  */
 export async function createRealRunner(options = {}) {
-  const deckPath = options.deck ?? DEFAULT_DECK;
+  const deckPath = resolve(options.deck ?? DEFAULT_DECK);
+  const logger = options.logger === undefined ? (options.quiet ? null : console) : options.logger;
   const cardsPaths = Array.isArray(options.cardsDbs) && options.cardsDbs.length > 0
     ? options.cardsDbs.filter((value) => typeof value === 'string' && value.trim())
     : [options.cardsDb ?? DEFAULT_CARDS_DB];
@@ -128,23 +129,29 @@ export async function createRealRunner(options = {}) {
   // Load deck
   const deck = normalizeDeckOption(options.playerDeck) ?? await loadDeck(deckPath);
   const opponentDeck = normalizeDeckOption(options.opponentDeck) ?? { main: [], extra: [], side: [] };
-  const playerOpening = normalizeOpeningOption(options.playerOpening) ?? { opening: [], remain: [], label: null };
-  const opponentOpening = normalizeOpeningOption(options.opponentOpening) ?? { opening: [], remain: [], label: null };
 
-  if (!options.quiet) {
-    console.log(`[RunnerFactory] Creating real runner with deck: ${deckPath}`);
-    console.log(`[RunnerFactory] Main deck: ${deck.main.length} cards`);
-    console.log(`[RunnerFactory] Extra deck: ${deck.extra.length} cards`);
-    console.log(`[RunnerFactory] Seed: ${seed}`);
+
+  if (logger) {
+    logger.log(`[RunnerFactory] Creating real runner with deck: ${deckPath}`);
+    logger.log(`[RunnerFactory] Main deck: ${deck.main.length} cards`);
+    logger.log(`[RunnerFactory] Extra deck: ${deck.extra.length} cards`);
+    logger.log(`[RunnerFactory] Seed: ${seed}`);
   }
 
   // Import combo-simulator functions
   const comboSimulator = require(resolve(PROJECT_ROOT, 'combo-simulator.cjs'));
+  const playerOpening = normalizeOpeningOption(options.playerOpening)
+    ?? comboSimulator.simulateOpeningHand(deck.main, drawCount, seed);
+  const opponentOpening = normalizeOpeningOption(options.opponentOpening)
+    ?? comboSimulator.simulateOpeningHand(opponentDeck.main, drawCount, (seed ^ 0x9e3779b9) >>> 0);
 
   // Build job object for createSearchContext
   const job = {
     cardsPath,
     cardsPaths,
+    logger,
+    readScriptFile: options.readScriptFile,
+    disableRootSnapshotCache: true,
     scriptDirs: scriptDirs.length > 0 ? scriptDirs : [scriptsDir],
     seed,
     drawCount,
@@ -166,10 +173,15 @@ export async function createRealRunner(options = {}) {
 
   // Create search context (runtime + runner)
   const { runtime, runner } = await comboSimulator.createSearchContext(job);
+  runner.dispose = () => {
+    if (runner.disposed) return;
+    runner.disposed = true;
+    return comboSimulator.cleanupRuntime(runtime, runner);
+  };
 
-  if (!options.quiet) {
-    console.log(`[RunnerFactory] Runner created successfully`);
-    console.log(`[RunnerFactory] Runner type: ${runner.constructor.name}`);
+  if (logger) {
+    logger.log(`[RunnerFactory] Runner created successfully`);
+    logger.log(`[RunnerFactory] Runner type: ${runner.constructor.name}`);
   }
 
   return runner;

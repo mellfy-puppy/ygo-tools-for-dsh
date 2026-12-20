@@ -8,7 +8,7 @@ export const BACKEND_STATUS = Object.freeze({
 });
 
 export function createYgoBackend(config = {}) {
-  const adapter = createSourceAdapter(resolveBackendConfig(config));
+  const adapter = createSourceAdapter(config);
   return {
     config: adapter.config,
     status: BACKEND_STATUS,

@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir, platform } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
@@ -24,7 +26,7 @@ export async function discoverYgoPro2(input = {}, environment = process.env) {
   const roots = uniquePaths([
     ...options.explicitRoots,
     ...options.environmentRoots,
-    ...(options.standardLocations ? standardRoots(environment) : []),
+    ...(options.standardLocations ? await standardRoots(environment) : []),
   ]);
   const searchedRoots = [];
   const diagnostics = [];
@@ -74,7 +76,7 @@ export async function discoverYgoPro2(input = {}, environment = process.env) {
 
 function normalizeOptions(input, environment) {
   const record = asRecord(input);
-  const explicitRoots = [record.root, ...(Array.isArray(record.roots) ? record.roots : [])]
+  const explicitRoots = [record.ygoPro2Root, record.root, ...(Array.isArray(record.roots) ? record.roots : [])]
     .filter(isPath)
     .map((value) => resolve(value));
   const environmentRoots = ENV_ROOT_KEYS
@@ -99,14 +101,14 @@ function normalizeOptions(input, environment) {
     environmentRoots,
     externalPolicyRoots,
     scan: record.scan !== false,
-    standardLocations: record.standardLocations !== false,
+    standardLocations: record.standardLocations ?? explicitRoots.length === 0,
     maxDepth: clampInteger(record.maxDepth, 2, 0, 6),
     maxDirectories: clampInteger(record.maxDirectories, 1200, 50, 10000),
     maxInstallations: clampInteger(record.maxInstallations, 20, 1, 100),
   };
 }
 
-function standardRoots(environment) {
+async function standardRoots(environment) {
   const home = environment.HOME || environment.USERPROFILE || homedir();
   const roots = [
     join(home, 'YGOPro2'),
@@ -122,10 +124,7 @@ function standardRoots(environment) {
     }
     const username = environment.USERNAME;
     if (isPath(username)) {
-      // Installers sometimes place the profile on a non-system drive while
-      // leaving LOCALAPPDATA pointed at the system profile.
-      for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
-        const drive = `${letter}:\\`;
+      for (const drive of await localDriveRoots()) {
         roots.push(
           join(drive, 'Users', username, 'AppData', 'Local', 'YGOPro2'),
           join(drive, 'Users', username, 'AppData', 'Roaming', 'YGOPro2'),
@@ -138,6 +137,18 @@ function standardRoots(environment) {
     roots.push(join(home, '.local', 'share', 'YGOPro2'), '/opt/ygopro2', '/usr/local/share/ygopro2');
   }
   return roots;
+}
+
+async function localDriveRoots() {
+  const command = "[IO.DriveInfo]::GetDrives() | Where-Object DriveType -eq Fixed | Select-Object -ExpandProperty Name";
+  try {
+    const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+      windowsHide: true, timeout: 3000,
+    });
+    return stdout.split(/\r?\n/).map(line => line.trim()).filter(line => /^[A-Z]:\\$/i.test(line));
+  } catch {
+    return [];
+  }
 }
 
 async function scanRoot(root, candidates, options, diagnostics) {
@@ -170,6 +181,7 @@ async function inspectCandidate(root, candidates, options, diagnostics) {
     windbotExecutable: await firstExisting(root, [join('WindBot', 'WindBot.exe'), 'WindBot.exe', join('windbot', 'WindBot.exe')]),
     cardsDatabase: await firstExisting(root, [join('cdb', 'cards.cdb'), 'cards.cdb', join('database', 'cards.cdb')]),
     scriptsDirectory: await firstDirectory(root, ['script', 'scripts', join('data', 'script')]),
+    scriptArchive: await firstExisting(root, [join('data', 'script.zip'), 'script.zip']),
     replayDirectory: await firstDirectory(root, ['replay', 'replays']),
   };
   const markerCount = Object.values(markerPaths).filter(Boolean).length;
@@ -194,7 +206,7 @@ async function inspectCandidate(root, candidates, options, diagnostics) {
 async function finalizeCandidate(candidate, externalPolicyClient) {
   const paths = candidate.markerPaths;
   const bridgeComponentsFound = Boolean(paths.serverExecutable && paths.windbotExecutable && paths.cardsDatabase);
-  const bridgeLaunchReady = Boolean(bridgeComponentsFound && externalPolicyClient?.verified);
+  const bridgeLaunchReady = Boolean(bridgeComponentsFound && paths.scriptsDirectory && paths.scriptArchive && externalPolicyClient?.verified);
   const capabilities = {
     aiServer: Boolean(paths.serverExecutable),
     guiClient: Boolean(paths.clientExecutable),

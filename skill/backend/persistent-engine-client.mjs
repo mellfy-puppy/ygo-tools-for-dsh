@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { closeSync, mkdirSync, openSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_ENGINE_HOST,
@@ -7,6 +9,8 @@ import {
 } from './persistent-engine-server.mjs';
 
 const SERVER_ENTRY = fileURLToPath(new URL('./persistent-engine-server.mjs', import.meta.url));
+const MAX_STARTUP_LOG_BYTES = 128 * 1024;
+const STARTUP_LOG_TAIL_CHARS = 1500;
 
 export function createPersistentEngineClient(options = {}) {
   const hostname = readString(options.hostname ?? process.env.YGO_ENGINE_HOST) ?? DEFAULT_ENGINE_HOST;
@@ -15,6 +19,8 @@ export function createPersistentEngineClient(options = {}) {
   const autoStart = options.autoStart !== false;
   const startupTimeoutMs = normalizeTimeout(options.startupTimeoutMs, 15000);
   let starting = null;
+  let activeWaiters = 0;
+  let cancelStartupIfIdle = null;
 
   async function health(requestOptions = {}) {
     try {
@@ -40,25 +46,38 @@ export function createPersistentEngineClient(options = {}) {
     if (current.ok) return current;
     if (current.code === 'ENGINE_HOST_PROTOCOL_MISMATCH' || !autoStart) throw new Error(current.error);
     signal?.throwIfAborted();
+
     if (!starting) {
-      starting = startDetachedHost({
+      const startupAbort = new AbortController();
+      cancelStartupIfIdle = () => {
+        if (activeWaiters === 0) startupAbort.abort(new DOMException('Startup cancelled.', 'AbortError'));
+      };
+      const startupPromise = runStartup({
         hostname,
         port,
+        startupTimeoutMs,
         env: { ...process.env, ...asRecord(options.serverEnv) },
-      }).finally(() => { starting = null; });
+        logPath: resolveStartupLogPath(options),
+        startupSignal: startupAbort.signal,
+        hasWaiters: () => activeWaiters > 0,
+        health,
+      }).finally(() => {
+        starting = null;
+        cancelStartupIfIdle = null;
+      });
+      startupPromise.catch(() => {});
+      starting = startupPromise;
     }
-    // The detached host is shared by other sessions. Cancelling this wait must
-    // never kill it or submit a shutdown request.
-    await waitWithSignal(starting, signal);
-    const deadline = Date.now() + startupTimeoutMs;
-    let last;
-    while (Date.now() < deadline) {
-      last = await health({ signal, timeoutMs: Math.min(1500, deadline - Date.now()) });
-      if (last.ok) return last;
-      if (last.code === 'ENGINE_HOST_PROTOCOL_MISMATCH') throw new Error(last.error);
-      await delay(Math.min(75, Math.max(0, deadline - Date.now())), signal);
+
+    // Hold the lock across spawn + readiness polling while any waiter remains.
+    // Cancelling this wait must never kill the detached host or stop another waiter.
+    activeWaiters += 1;
+    try {
+      return await waitWithSignal(starting, signal);
+    } finally {
+      activeWaiters -= 1;
+      cancelStartupIfIdle?.();
     }
-    throw new Error(`Persistent engine host did not become ready within ${startupTimeoutMs} ms: ${last?.error ?? 'unknown error'}`);
   }
 
   async function execute(call, executeOptions = {}) {
@@ -86,27 +105,127 @@ export function createPersistentEngineClient(options = {}) {
   return { hostname, port, baseUrl, health, ensureStarted, execute, listTools };
 }
 
+function resolveStartupLogPath(options) {
+  const explicit = readString(options.startupLogPath);
+  if (explicit) return explicit;
+  const cacheDir = readString(options.serverEnv?.YGO_CACHE_DIR ?? process.env.YGO_CACHE_DIR);
+  return cacheDir ? join(cacheDir, 'engine-host-startup.log') : null;
+}
+
+function openStartupLogFd(logPath) {
+  if (!logPath) return null;
+  try {
+    mkdirSync(join(logPath, '..'), { recursive: true });
+    let flags = 'a';
+    try {
+      if (statSync(logPath).size >= MAX_STARTUP_LOG_BYTES) flags = 'w';
+    } catch {}
+    return openSync(logPath, flags);
+  } catch {
+    return null;
+  }
+}
+
+function closeFdQuietly(fd) {
+  if (typeof fd !== 'number') return;
+  try { closeSync(fd); } catch {}
+}
+
+function formatStartupLogTail(logPath) {
+  if (!logPath) return '';
+  try {
+    const raw = readFileSync(logPath, 'utf8').trim();
+    if (!raw) return ` (log: ${logPath})`;
+    const tail = raw.length > STARTUP_LOG_TAIL_CHARS ? `...${raw.slice(-STARTUP_LOG_TAIL_CHARS)}` : raw;
+    return ` (log: ${logPath})\n${tail}`;
+  } catch {
+    return ` (log: ${logPath})`;
+  }
+}
+
+async function runStartup({ hostname, port, startupTimeoutMs, env, logPath, startupSignal, hasWaiters, health }) {
+  const pollAbort = new AbortController();
+  const onStartupAbort = () => pollAbort.abort(startupSignal.reason);
+  startupSignal.addEventListener('abort', onStartupAbort, { once: true });
+  let exited = null;
+  const handle = await startDetachedHost({
+    hostname,
+    port,
+    env,
+    logPath,
+    onExit(info) {
+      exited = info;
+      pollAbort.abort(new Error('Persistent engine host exited before ready.'));
+    },
+  });
+  try {
+    if (!hasWaiters() || startupSignal.aborted) return null;
+    const deadline = Date.now() + startupTimeoutMs;
+    let last;
+    while (Date.now() < deadline && hasWaiters() && !exited && !startupSignal.aborted) {
+      try {
+        last = await health({
+          signal: pollAbort.signal,
+          timeoutMs: Math.min(1500, Math.max(1, deadline - Date.now())),
+        });
+      } catch (error) {
+        if (exited || startupSignal.aborted || !hasWaiters()) break;
+        throw error;
+      }
+      if (last.ok) return last;
+      if (last.code === 'ENGINE_HOST_PROTOCOL_MISMATCH') throw new Error(last.error);
+      const step = Math.min(75, Math.max(0, deadline - Date.now()));
+      if (step > 0) {
+        try {
+          await delay(step, pollAbort.signal);
+        } catch (error) {
+          if (exited || startupSignal.aborted || !hasWaiters()) break;
+          throw error;
+        }
+      }
+    }
+    if (!hasWaiters() || startupSignal.aborted) return null;
+    if (exited) {
+      throw new Error(
+        `Persistent engine host exited before ready (code=${exited.code ?? 'null'}, signal=${exited.signal ?? 'null'}).${formatStartupLogTail(logPath)}`,
+      );
+    }
+    throw new Error(
+      `Persistent engine host did not become ready within ${startupTimeoutMs} ms: ${last?.error ?? 'unknown error'}${formatStartupLogTail(logPath)}`,
+    );
+  } finally {
+    handle.stopExitTracking();
+    startupSignal.removeEventListener('abort', onStartupAbort);
+  }
+}
+
 function startDetachedHost(options) {
   return new Promise((resolve, reject) => {
+    const logFd = openStartupLogFd(options.logPath);
     try {
       const child = spawn(process.execPath, [SERVER_ENTRY, '--host', options.hostname, '--port', String(options.port)], {
         detached: true,
         env: options.env,
-        stdio: 'ignore',
+        stdio: typeof logFd === 'number' ? ['ignore', logFd, logFd] : 'ignore',
         windowsHide: true,
       });
+      closeFdQuietly(logFd);
+      const onExitListener = (code, signal) => options.onExit?.({ code, signal });
+      const stopExitTracking = () => child.off?.('exit', onExitListener);
       const onError = (error) => {
         child.off('spawn', onSpawn);
         reject(error);
       };
       const onSpawn = () => {
         child.off('error', onError);
+        child.once?.('exit', onExitListener);
         child.unref();
-        resolve();
+        resolve({ stopExitTracking });
       };
       child.once('error', onError);
       child.once('spawn', onSpawn);
     } catch (error) {
+      closeFdQuietly(logFd);
       reject(error);
     }
   });

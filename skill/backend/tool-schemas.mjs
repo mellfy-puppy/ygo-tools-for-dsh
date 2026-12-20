@@ -81,10 +81,10 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
   searchCards: {
     type: 'object',
     properties: {
-      query: { type: 'string', minLength: 1 },
-      mode: { type: 'string', enum: ['all', 'name', 'text'], default: 'all' },
-      type: { type: 'string', minLength: 1 },
-      limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+      query: { type: 'string', minLength: 1, description: 'Case-insensitive card name or effect substring.' },
+      mode: { type: 'string', enum: ['all', 'name', 'text'], default: 'all', description: 'Search both names and text, names only, or effect text only.' },
+      type: { type: 'string', minLength: 1, description: 'Optional card type/race/attribute filter token.' },
+      limit: { type: 'integer', minimum: 1, maximum: 100, default: 20, description: 'Maximum matching cards to return.' },
     },
     required: ['query'],
     additionalProperties: false,
@@ -151,8 +151,10 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
   getBanlistContext: {
     type: 'object',
     properties: {
-      listName: { type: 'string', minLength: 1 }, listIndex: { type: 'integer', minimum: 0 },
-      cardName: { type: 'string', minLength: 1 }, name: { type: 'string', minLength: 1 },
+      listName: { type: 'string', minLength: 1, description: 'Optional banlist title (for example "2026.10").' },
+      listIndex: { type: 'integer', minimum: 0, description: '0-based banlist index in lflist.conf.' },
+      cardName: { type: 'string', minLength: 1, description: 'Optional card name to check on the banlist.' },
+      name: { type: 'string', minLength: 1, description: 'Alias of cardName.' },
       id: cardId, cardId, passcode: cardId,
     },
     additionalProperties: false,
@@ -160,8 +162,11 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
   setSessionDeck: {
     type: 'object',
     properties: {
-      ydk: { type: 'string', minLength: 1 }, deckText: { type: 'string', minLength: 1 }, deck,
-      name: { type: 'string', minLength: 1 }, fileName: { type: 'string', minLength: 1 },
+      ydk: { type: 'string', minLength: 1, description: 'Full YDK text copied verbatim.' },
+      deckText: { type: 'string', minLength: 1, description: 'Alias of ydk.' },
+      deck,
+      name: { type: 'string', minLength: 1, description: 'Optional deck display name.' },
+      fileName: { type: 'string', minLength: 1 },
       deckName: { type: 'string', minLength: 1 },
     },
     anyOf: [{ required: ['ydk'] }, { required: ['deckText'] }, { required: ['deck'] }],
@@ -186,11 +191,12 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
   editSessionDeck: {
     type: 'object',
     properties: {
-      operation: { type: 'string', enum: ['add', 'remove', 'set', 'clear'] },
-      section: { type: 'string', enum: ['main', 'extra', 'side'], default: 'main' },
-      cardName: { type: 'string', minLength: 1 }, name: { type: 'string', minLength: 1 },
+      operation: { type: 'string', enum: ['add', 'remove', 'set', 'clear'], description: 'Deck edit action: add, remove, set quantity, or clear section.' },
+      section: { type: 'string', enum: ['main', 'extra', 'side'], default: 'main', description: 'Target deck section.' },
+      cardName: { type: 'string', minLength: 1, description: 'Card name for add, remove, or set.' },
+      name: { type: 'string', minLength: 1 },
       id: cardId, cardId, passcode: cardId,
-      quantity: { type: 'integer', minimum: 0, maximum: 60 },
+      quantity: { type: 'integer', minimum: 0, maximum: 60, description: 'Copies to add, remove, or set.' },
       count: { type: 'integer', minimum: 0, maximum: 60 },
     },
     required: ['operation'],
@@ -199,7 +205,8 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
   exportSessionDeck: {
     type: 'object',
     properties: {
-      save: { type: 'boolean' }, fileName: { type: 'string', minLength: 1 },
+      save: { type: 'boolean', description: 'Write the exported YDK to the configured decks directory.' },
+      fileName: { type: 'string', minLength: 1, description: 'Output .ydk filename under the configured decks directory.' },
       file: { type: 'string', minLength: 1 }, outputPath: { type: 'string', minLength: 1 },
     },
     additionalProperties: false,
@@ -251,18 +258,20 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
       category: {
         type: 'string',
         enum: ['summon', 'spsummon', 'activate', 'set', 'battle', 'phase', 'other'],
+        description: 'Optional action category filter.',
       },
-      offset: { type: 'integer', minimum: 0 },
-      limit: { type: 'integer', minimum: 1, maximum: 500, default: 100 },
-      includeDescriptions: { type: 'boolean', default: false },
-      includeGrouped: { type: 'boolean', default: false },
+      offset: { type: 'integer', minimum: 0, description: 'Pagination offset into matching legal actions.' },
+      limit: { type: 'integer', minimum: 1, maximum: 500, default: 100, description: 'Maximum legal actions to return in this page.' },
+      includeDescriptions: { type: 'boolean', default: false, description: 'Include full database card descriptions for candidate cards.' },
+      includeGrouped: { type: 'boolean', default: false, description: 'Group returned legal actions by category.' },
     },
     additionalProperties: false,
   },
   executeAction: {
     type: 'object',
     properties: {
-      actionLabel: { type: 'string', minLength: 1 }, actionIndex: { type: 'integer', minimum: 0 },
+      actionLabel: { type: 'string', minLength: 1, description: 'Exact legal action label from the current decision.' },
+      actionIndex: { type: 'integer', minimum: 0, description: 'Exact legal action index from the current decision.' },
       selectionIndexes: {
         type: 'array', minItems: 1, maxItems: 255, uniqueItems: true,
         items: { type: 'integer', minimum: 0, maximum: 255 },
@@ -280,6 +289,7 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
     properties: {
       actionLabels: {
         type: 'array', minItems: 1, maxItems: 64,
+        description: 'Ordered sequence of legal action labels, indexes, or selector objects to test before rolling back.',
         items: {
           anyOf: [
             { type: 'string', minLength: 1 }, { type: 'integer', minimum: 0 },
@@ -300,27 +310,31 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
   saveCheckpoint: {
     type: 'object',
     properties: {
-      name: { type: 'string', minLength: 1, maxLength: 80 }, note: { type: 'string', maxLength: 500 },
-      overwrite: { type: 'boolean' },
+      name: { type: 'string', minLength: 1, maxLength: 80, description: 'Checkpoint name used for later restore or delete.' },
+      note: { type: 'string', maxLength: 500, description: 'Optional short note describing the branch state.' },
+      overwrite: { type: 'boolean', description: 'Replace an existing manual checkpoint with the same name.' },
     },
     additionalProperties: false,
   },
   restoreCheckpoint: {
     type: 'object',
     properties: {
-      id: { type: 'string', minLength: 1 }, name: { type: 'string', minLength: 1 },
+      id: { type: 'string', minLength: 1, description: 'Checkpoint ID to restore.' },
+      name: { type: 'string', minLength: 1, description: 'Checkpoint name to restore (defaults to latest when id and name are omitted).' },
       graveyardLimit: { type: 'integer', minimum: 1 },
     },
     additionalProperties: false,
   },
   listCheckpoints: {
-    type: 'object', properties: { includeAutomatic: { type: 'boolean' } }, additionalProperties: false,
+    type: 'object', properties: { includeAutomatic: { type: 'boolean', description: 'Include automatic pre-executeAction checkpoints.' } }, additionalProperties: false,
   },
   deleteCheckpoint: {
     type: 'object',
     properties: {
-      id: { type: 'string', minLength: 1 }, name: { type: 'string', minLength: 1 }, all: { type: 'boolean' },
-      includeAutomatic: { type: 'boolean' },
+      id: { type: 'string', minLength: 1 },
+      name: { type: 'string', minLength: 1 },
+      all: { type: 'boolean', description: 'Delete all checkpoints matching the scope.' },
+      includeAutomatic: { type: 'boolean', description: 'Also delete automatic checkpoints when all is true.' },
     },
     anyOf: [{ required: ['id'] }, { required: ['name'] }, { required: ['all'] }],
     additionalProperties: false,
@@ -328,10 +342,13 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
   parseYrpRoute: {
     type: 'object',
     properties: {
-      yrpBase64: { type: 'string', minLength: 1 }, file: { type: 'string', minLength: 1 },
+      yrpBase64: { type: 'string', minLength: 1, description: 'Base64-encoded .yrp replay bytes.' },
+      file: { type: 'string', minLength: 1, description: 'Caller-provided .yrp replay file path.' },
       fileName: { type: 'string', minLength: 1 },
       cardsDbPaths: { type: 'array', items: { type: 'string', minLength: 1 } },
       scriptDirs: { type: 'array', items: { type: 'string', minLength: 1 } },
+      ygopro2Compatible: { type: 'boolean', description: 'Use a local YGOPro2 installation native ocgcore and script bundle to parse this replay.' },
+      ygoPro2Root: { type: 'string', minLength: 1, description: 'Optional YGOPro2 installation directory when ygopro2Compatible is true.' },
     },
     anyOf: [{ required: ['yrpBase64'] }, { required: ['file'] }],
     additionalProperties: false,
@@ -404,7 +421,8 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
     type: 'object',
     properties: {
       title: { type: 'string', minLength: 1 }, fileName: { type: 'string', minLength: 1 },
-      yrpVersion: { type: 'integer', enum: [1, 2] }, replayDir: { type: 'string', minLength: 1 },
+      yrpVersion: { type: 'integer', enum: [1, 2], description: 'Replay container format version (1 for YRP, 2 for YRPX).' },
+      replayDir: { type: 'string', minLength: 1 },
       surrenderIfRunning: { type: 'boolean', description: 'For a live AI.Server duel only: surrender before saving the authoritative server replay.' },
       surrenderTimeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, default: 10000 },
     },
@@ -413,9 +431,11 @@ export const TOOL_INPUT_SCHEMAS = Object.freeze({
   saveRouteFile: {
     type: 'object',
     properties: {
-      title: { type: 'string', minLength: 1 }, fileName: { type: 'string', minLength: 1 },
-      format: { type: 'string', enum: ['markdown', 'json', 'txt'] },
-      content: { type: 'string', minLength: 1, maxLength: 200000 }, routeDir: { type: 'string', minLength: 1 },
+      title: { type: 'string', minLength: 1, description: 'Report title used when fileName is omitted.' },
+      fileName: { type: 'string', minLength: 1, description: 'Target filename inside the configured route directory.' },
+      format: { type: 'string', enum: ['markdown', 'json', 'txt'], description: 'Output file format.' },
+      content: { type: 'string', minLength: 1, maxLength: 200000, description: 'Verified route report content to write.' },
+      routeDir: { type: 'string', minLength: 1 },
     },
     required: ['content'],
     additionalProperties: false,
@@ -513,8 +533,8 @@ export const PUBLIC_TOOL_INPUT_SCHEMAS = Object.freeze({
     type: 'object',
     properties: {
       ...mergeProperties('resetGame'),
-      fixedOpening: cardQueryArray,
-      clearFixedOpening: { type: 'boolean' },
+      fixedOpening: { ...cardQueryArray, description: 'Exact opening cards to place on top of the main deck atomically before reset.' },
+      clearFixedOpening: { type: 'boolean', description: 'Clear any saved fixed opening before resetting.' },
     },
     additionalProperties: false,
   },

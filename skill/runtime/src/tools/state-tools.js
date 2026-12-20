@@ -87,7 +87,7 @@ export function listActions(runnerOrContext, options = {}) {
   }
 
   const decision = asRecord(runner.currentDecision);
-  const rawActions = arrayValue(decision.actions);
+  const rawActions = runner.externalDuel && runner.decisionReady === false ? [] : arrayValue(decision.actions);
   const category = normalizeActionCategory(options.category);
   if (options.category && !category) {
     return {
@@ -130,7 +130,7 @@ export function listActions(runnerOrContext, options = {}) {
       nextOffset: offset + actions.length < matchingActions.length ? offset + actions.length : null,
       category,
       decision: getDecisionName(runner.currentDecision),
-      factorizedSelection: decision.factorizedSelection === true,
+      factorizedSelection: rawActions.length > 0 && decision.factorizedSelection === true,
       estimatedLegalCandidateCount: readNumber(decision.estimatedLegalCandidateCount),
       selectionConstraints: asRecord(decision.selectionConstraints),
       terminal: Boolean(decision.terminal),
@@ -466,6 +466,7 @@ function formatActionSummary(action, index, includeDescription = false) {
     label,
     category,
     kind,
+    ...(Array.isArray(record.cards) ? { cards: record.cards } : {}),
     ...(includeDescription ? { description: summarizeActionDescription(record.text, category) } : {}),
   };
 }
@@ -783,7 +784,7 @@ function normalizeLifePoints(value) {
  * @param {unknown} value
  * @returns {string | null}
  */
-function getDecisionName(value) {
+export function getDecisionName(value) {
   const decision = asRecord(value);
   const message = asRecord(decision.message);
   const constructorValue = message.constructor;
@@ -791,10 +792,16 @@ function getDecisionName(value) {
     ? constructorValue.name
     : asRecord(constructorValue).name;
   return (
-    readString(decision.reason) ??
+    readString(decision.messageName) ??
+    (constructorValue === Object ? null : readString(constructorName)) ??
     readString(decision.name) ??
-    readString(constructorName)
+    readString(decision.reason)
   );
+}
+
+export function readSelectionCards(actions, selectionIndexes) {
+  const chosen = new Set(selectionIndexes);
+  return actions.filter(action => chosen.has(action.selectionIndex)).flatMap(action => action.cards ?? []);
 }
 
 /**

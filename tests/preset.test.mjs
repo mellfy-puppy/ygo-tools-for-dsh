@@ -23,14 +23,18 @@ test('bundle supplies the game preset to current DSH composition', () => {
   assert.ok(plugins.some(row => row.name === '@deepseek-ai/dsh-skill-filesystem'));
   assert.ok(plugins.some(row => row.name === '@deepseek-ai/dsh-tool-pwsh'));
   assert.ok(plugins.some(row => row.name === '@deepseek-ai/dsh-tool-bash'));
+  assert.ok(plugins.some(row => row.name === '@deepseek-ai/dsh-tool-cordis'));
+  assert.ok(plugins.some(row => row.name === '@deepseek-ai/dsh-tool-document'));
   assert.equal(new Set(plugins.map(row => row.id)).size, plugins.length);
 });
 
-test('declared compatibility admits DSH 0.2 and rejects 0.1 and 0.3 runtimes', () => {
-  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.1-rc.1'), undefined);
-  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.2.1'), undefined);
-  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.1.7-rc.2'));
-  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.3.0'));
+test('declared compatibility admits DSH 0.3 and rejects 0.2 and 0.4 runtimes', () => {
+  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.1'), undefined);
+  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.4'), undefined);
+  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0'), undefined);
+  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.5'));
+  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.4.0-alpha.1'));
+  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.4.0'));
 });
 
 test('every DSH plugin in the preset resolves in the installed runtime', () => {

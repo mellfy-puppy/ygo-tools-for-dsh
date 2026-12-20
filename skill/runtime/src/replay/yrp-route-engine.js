@@ -1,10 +1,10 @@
 // @ts-check
 
 import { existsSync } from 'node:fs';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { openCardsDatabase } from '../database/cards-db.js';
 
@@ -15,6 +15,7 @@ const DEFAULT_SCRIPTS_DIR = resolve(SKILL_ROOT, 'resources/lib/ygopro-scripts');
 const DEFAULT_PRERELEASE_ROOT = resolve(SKILL_ROOT, 'resources/lib/prerelease');
 const DEFAULT_YGOPRO2_ROOT = process.env.YGO_YGOPRO2_ROOT || '';
 const DEFAULT_YGOPRO2_SCRIPT_CACHE_ROOT = resolve(PROJECT_ROOT, '.cache/ygopro2-script-root');
+let nativeReplayQueue = Promise.resolve();
 const DEFAULT_SNAPSHOT_POOL_SIZE = 64;
 const DEFAULT_MAX_REPLAY_CANDIDATES = 2048;
 const UNBOUNDED_REPLAY_PARSE_BUDGET = Number.POSITIVE_INFINITY;
@@ -97,11 +98,15 @@ export async function parseYrpRouteFromBuffer(payload, options = {}) {
     const bytes = normalizePayload(payload);
     const replayPayload = extractEmbeddedYrpPayload(bytes);
     const replay = new YGOProYrp().fromYrp(replayPayload.bytes);
-    const data = await buildRouteDataFromReplay(replay, {
+    const parse = () => buildRouteDataFromReplay(replay, {
       ...record,
       container: replayPayload.container,
       originalPayload: bytes,
     });
+    const native = readBoolean(record.ygopro2Compatible) || ['native', 'ygopro2'].includes(record.engineBackend);
+    const task = native ? nativeReplayQueue.then(parse) : parse();
+    if (native) nativeReplayQueue = task.catch(() => {});
+    const data = await task;
     data.context = createYrpRouteContext(data);
     return { ok: true, data };
   } catch (error) {
@@ -439,6 +444,9 @@ async function buildRouteDataFromReplay(replay, options) {
         responseCount: responses.length,
         consumedResponseCount: cursor,
         fullyConsumed: cursor === responses.length,
+      compatibility: replayBackend.compatibility,
+      routeComplete: cursor === responses.length && !warnings.length &&
+        !/RETRY|STATUS_END|PROCESS_|NO_ACTION|AUTO_RESPONSE_FAIL/.test(runner?.currentDecision?.reason ?? ''),
         clientTraceAvailable: Boolean(clientTrace),
         clientTraceSource: clientTrace?.source ?? null,
         clientTraceUnavailableReason: clientTrace
@@ -1308,13 +1316,14 @@ async function resolveReplayBackendOptions(options) {
   const ygopro2Paths = ygopro2Root ? getYgoPro2ResourcePaths(ygopro2Root) : null;
   const canUseYgoPro2 =
     Boolean(ygopro2Paths?.cardsPath && existsSync(ygopro2Paths.cardsPath)) &&
-    Boolean(ygopro2Paths?.scriptsDir && existsSync(ygopro2Paths.scriptsDir)) &&
+    Boolean(ygopro2Paths && (existsSync(ygopro2Paths.scriptsDir) || existsSync(ygopro2Paths.scriptZipPath))) &&
     Boolean(ygopro2Paths?.ocgcoreDllPath && existsSync(ygopro2Paths.ocgcoreDllPath));
 
   if (wantsYgoPro2 && canUseYgoPro2) {
     const ygopro2ScriptRoot = await prepareYgoPro2ScriptRoot(ygopro2Paths);
     return {
-      engineBackend: explicitBackend && explicitBackend !== 'ygopro2' ? explicitBackend : 'native',
+      compatibility: 'ygopro2',
+      engineBackend: 'native',
       cardsPath: explicitCardsPath ?? ygopro2Paths.cardsPath,
       cardsPaths: explicitCardsPaths.length > 0 ? explicitCardsPaths : [explicitCardsPath ?? ygopro2Paths.cardsPath],
       scriptDirs: explicitScriptDirs.length > 0 ? explicitScriptDirs : [join(ygopro2ScriptRoot, 'script')],
@@ -1323,8 +1332,10 @@ async function resolveReplayBackendOptions(options) {
     };
   }
 
+  if (wantsYgoPro2) throw new Error('YGOPro2 replay compatibility requires an installation with cards.cdb, scripts, and ocgcore.dll.');
   return {
-    engineBackend: explicitBackend === 'ygopro2' ? 'native' : (explicitBackend ?? 'js'),
+    compatibility: 'embedded',
+    engineBackend: explicitBackend ?? 'js',
     cardsPath: explicitCardsPath ?? (explicitCardsPaths.at(-1) ?? DEFAULT_CARDS_DB),
     cardsPaths: explicitCardsPaths.length > 0
       ? explicitCardsPaths
@@ -1352,8 +1363,8 @@ function resolveDefaultScriptDirs() {
 
 function detectYgoPro2Root(options) {
   const explicitRoot = readNonEmptyString(options.ygopro2Root ?? options.ygoPro2Root);
+  if (explicitRoot) return existsSync(explicitRoot) ? explicitRoot : null;
   const candidates = [
-    explicitRoot,
     readNonEmptyString(process.env.YGOPRO2_ROOT),
     readNonEmptyString(process.env.YGO_PRO2_ROOT),
     DEFAULT_YGOPRO2_ROOT,
@@ -1367,23 +1378,38 @@ function getYgoPro2ResourcePaths(root) {
     root: base,
     cardsPath: join(base, 'cdb', 'cards.cdb'),
     scriptsDir: join(base, 'script'),
-    scriptZipPath: join(base, 'data', 'script.zip'),
+    scriptZipPath: [join(base, 'data', 'script.zip'), join(base, 'script.zip')].find(existsSync) ?? join(base, 'data', 'script.zip'),
     ocgcoreDllPath: join(base, 'YGOPro2_Data', 'Plugins', 'ocgcore.dll'),
   };
 }
 
-async function prepareYgoPro2ScriptRoot(paths) {
-  const cacheRoot = DEFAULT_YGOPRO2_SCRIPT_CACHE_ROOT;
-  const requiredScript = join(cacheRoot, 'script', 'c68353324.lua');
-  const requiredUtility = join(cacheRoot, 'script', 'constant.lua');
-  if (existsSync(requiredScript) && existsSync(requiredUtility)) {
-    return cacheRoot;
+export async function prepareYgoPro2ScriptRoot(paths, cacheDirectory = DEFAULT_YGOPRO2_SCRIPT_CACHE_ROOT) {
+  if (!existsSync(paths.scriptZipPath)) return paths.root;
+  const bytes = await readFile(paths.scriptZipPath);
+  const version = createHash('sha256').update(paths.scriptZipPath).update('\0').update(bytes).digest('hex');
+  const cacheRoot = join(cacheDirectory, version);
+  if (existsSync(cacheRoot)) return cacheRoot;
+  const archive = await requireSkillDependency('jszip').loadAsync(bytes);
+  await mkdir(cacheDirectory, { recursive: true });
+  const staging = await mkdtemp(join(cacheDirectory, '.staging-'));
+  try {
+    for (const entry of Object.values(archive.files)) {
+      if (entry.dir) continue;
+      const name = String(entry.unsafeOriginalName ?? entry.name);
+      if (!/^script\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.lua$/i.test(name)) continue;
+      const target = join(staging, name);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, await entry.async('nodebuffer'));
+    }
+    if (!existsSync(join(staging, 'script', 'constant.lua'))) {
+      throw new Error('YGOPro2 script.zip is missing script/constant.lua.');
+    }
+    await rename(staging, cacheRoot).catch(error => {
+      if (!existsSync(cacheRoot)) throw error;
+    });
+  } finally {
+    await rm(staging, { recursive: true, force: true });
   }
-  if (!existsSync(paths.scriptZipPath)) {
-    return paths.root;
-  }
-  await mkdir(cacheRoot, { recursive: true });
-  execFileSync('tar.exe', ['-xf', paths.scriptZipPath, '-C', cacheRoot], { stdio: 'ignore' });
   return cacheRoot;
 }
 

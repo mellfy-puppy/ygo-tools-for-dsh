@@ -109,6 +109,10 @@ async function stageClient(source, target, libDir) {
     if (await exists(from)) await cp(from, join(target, 'expansions', name));
   }
   await cp(join(libDir, 'lflist.conf'), join(target, 'config', 'lflist.conf'));
+  const stringsSource = join(libDir, 'strings.conf');
+  if (await exists(stringsSource)) await cp(stringsSource, join(target, 'config', 'strings.conf'));
+  const testStringsSource = join(libDir, 'prerelease', 'test-strings.conf');
+  if (await exists(testStringsSource)) await cp(testStringsSource, join(target, 'expansions', 'test-strings.conf'));
 
   const configPath = join(target, 'config', 'config.conf');
   let playerName = '';

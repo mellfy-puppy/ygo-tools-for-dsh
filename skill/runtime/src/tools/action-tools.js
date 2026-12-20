@@ -1,8 +1,8 @@
 // @ts-check
 
-import { formatCurrentState } from './state-tools.js';
+import { formatCurrentState, getDecisionName, readSelectionCards } from './state-tools.js';
 
-const MAX_SIMULATION_ACTIONS = 50;
+export const MAX_SIMULATION_ACTIONS = 64;
 const DEFAULT_ACTION_SUMMARY_LIMIT = 100;
 
 /** @typedef {{ index: number, label: string, kind: string, description?: string }} ExecutedActionSummary */
@@ -30,9 +30,10 @@ const DEFAULT_ACTION_SUMMARY_LIMIT = 100;
  *
  * @param {unknown} runnerOrContext Runner instance, or an object with a `runner` property.
  * @param {ExecuteActionOptions | string | number} [options]
+ * @param {(state: unknown, historyLength: number | null, summary: object) => unknown} [onCommit]
  * @returns {ExecuteActionResult}
  */
-export function executeAction(runnerOrContext, options = {}) {
+export function executeAction(runnerOrContext, options = {}, onCommit) {
   const runner = resolveRunner(runnerOrContext);
   if (!runner) {
     return { ok: false, error: 'executeAction requires a runner with currentDecision.actions and step(action).' };
@@ -81,26 +82,36 @@ export function executeAction(runnerOrContext, options = {}) {
   }
 
   const historyBefore = readHistoryLength(runner);
+  const checkpointSummary = onCommit ? {
+    decision: getDecisionName(currentDecision), terminal: false, actionCount: rawActions.length,
+  } : undefined;
   const rollbackState = saveRollbackState(runner);
+  if (onCommit && rollbackState == null) {
+    return { ok: false, code: 'AUTOMATIC_CHECKPOINT_FAILED', error: 'Cannot save the pre-action state.' };
+  }
   const stateBefore = captureComparableState(runner, input.graveyardLimit);
   try {
-    runner.step(selection.action);
+    const step = runner.step(selection.action);
     const nextDecision = asRecord(runner.currentDecision);
+    assertEngineAcceptedStep(step, nextDecision);
     const state = captureFormattedState(runner, input.graveyardLimit);
     const rejected = detectRejectedNoProgressAction(selection.action, nextDecision, stateBefore, state);
     if (rejected) {
       const rollback = restoreRollbackState(runner, rollbackState);
       return {
         ok: false,
-        error: `${rejected} The action was rolled back; inspect listActions/getCurrentState and choose another legal branch.`,
+        error: rollback ? `${rejected} The action was rolled back.` : `${rejected} The action could not be rolled back; reset or restore a checkpoint.`,
         availableActions: summarizeActions(rawActions),
-        ...(rollback ? { restored: true } : { restored: false }),
+        restored: rollback,
+        requiresReset: !rollback,
       };
     }
 
+    const automaticCheckpoint = onCommit?.(rollbackState, historyBefore, checkpointSummary);
     return {
       ok: true,
       data: {
+        ...(onCommit ? { automaticCheckpoint } : {}),
         executedAction: formatActionSummary(selection.action, selection.index, input.includeDescriptions),
         nextDecision: summarizeDecision(nextDecision, input.includeDescriptions),
         state,
@@ -126,8 +137,8 @@ export function executeAction(runnerOrContext, options = {}) {
       ].filter(Boolean).join(' '),
       availableActions: summarizeActions(rawActions),
       restored: rollback,
-      fatal: classification.fatal,
-      requiresReset: classification.requiresReset,
+      fatal: classification.fatal || !rollback,
+      requiresReset: classification.requiresReset || !rollback,
       errorType: classification.errorType,
       retryAttempted: false,
       retrySkippedReason: classification.fatal
@@ -216,9 +227,10 @@ export function simulateActions(runnerOrContext, options = {}) {
       const historyBefore = readHistoryLength(runner);
       try {
         const stateBefore = captureComparableState(runner, input.graveyardLimit);
-        runner.step(selection.action);
-        const snapshot = runner.captureSnapshot();
+        const step = runner.step(selection.action);
         const nextDecision = asRecord(runner.currentDecision);
+        assertEngineAcceptedStep(step, nextDecision);
+        const snapshot = runner.captureSnapshot();
         const state = formatSimulationState(runner, snapshot, input.graveyardLimit);
 
         const simulatedStep = {
@@ -314,23 +326,33 @@ export function resetGame(runnerOrContext, options = {}) {
   const hasFixedOpeningRequest = input.data.playerOpeningCards !== undefined ||
     input.data.playerOpening !== undefined;
 
+  try {
+    if (input.data.playerOpeningCards) buildOpeningFromDeck(input.data.playerDeck ?? runner.playerDeck, 0, 0, input.data.playerOpeningCards, '');
+    if (input.data.opponentOpeningCards) buildOpeningFromDeck(input.data.opponentDeck ?? runner.opponentDeck, 0, 0, input.data.opponentOpeningCards, '');
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
   const originalConfig = captureRunnerResetConfig(runner);
+  let resetStarted = false;
   try {
     let resetRunner = runner;
     if (typeof runner.reset === 'function') {
+      resetStarted = true;
       const resetResult = runner.reset(buildRunnerResetOptions(input.data));
-      if (isPromiseLike(resetResult)) {
-        return { ok: false, error: 'resetGame does not support async runner.reset(); reset the session runner before calling this tool.' };
+      if (isPromiseLike(resetResult) || resetResult?.ok === false) {
+        throw new Error(resetResult?.error ?? 'resetGame does not support async runner.reset().');
       }
       resetRunner = resolveRunner(resetResult) ?? resolveRunner(asRecord(resetResult).runner) ?? runner;
     } else if (typeof runner.init === 'function') {
       applyResetInputToRunner(runner, input.data);
+      resetStarted = true;
       clearRunnerForReset(runner);
       runner.init();
     } else {
       return { ok: false, error: 'resetGame requires runner.init() or runner.reset(options).' };
     }
 
+    assertEngineAcceptedStep(null, asRecord(resetRunner.currentDecision));
     const summary = buildResetGameSummary(resetRunner, input.data);
     return {
       ok: true,
@@ -338,13 +360,28 @@ export function resetGame(runnerOrContext, options = {}) {
     };
   } catch (error) {
     restoreRunnerResetConfig(runner, originalConfig);
+    if (resetStarted) {
+      runner.currentDecision = { terminal: true, reason: 'RESET_FAILED', actions: [] };
+    }
     const message = error instanceof Error ? error.message : String(error);
     return {
       ok: false,
+      ...(resetStarted ? { code: 'RESET_FAILED', requiresReset: true } : {}),
       error: hasFixedOpeningRequest
         ? `${message} Fixed opening reset failed; do not clear the fixed opening or retry with a random seed unless the user explicitly asks.`
         : message,
     };
+  }
+}
+
+export function describeResetGame(runner, options = {}) {
+  const input = normalizeResetInput(runner, options);
+  if (!input.ok) return input;
+  try {
+    assertEngineAcceptedStep(null, asRecord(runner.currentDecision));
+    return { ok: true, data: buildResetGameSummary(runner, input.data) };
+  } catch (error) {
+    return { ok: false, code: 'RESET_ENGINE_REJECTED', error: error.message };
   }
 }
 
@@ -767,6 +804,7 @@ function formatActionSummary(action, index, includeDescription = false) {
     ...(Number.isInteger(record.selectionIndex) ? { selectionIndex: Number(record.selectionIndex) } : {}),
     label: readString(record.label) ?? `Action #${index}`,
     kind: readString(record.kind) ?? '',
+    ...(Array.isArray(record.cards) ? { cards: record.cards } : {}),
     ...(includeDescription
       ? { description: truncateText(readString(record.text)?.replace(/\s+/g, ' ') ?? '', 180) }
       : {}),
@@ -795,6 +833,7 @@ function buildFactorizedSelectionAction(decision, selectionIndexes) {
       kind: 'factorized_select_card',
       response,
       text: '',
+      cards: readSelectionCards(decision.actions, selectionIndexes),
     },
   };
 }
@@ -862,6 +901,16 @@ function restoreRollbackState(runner, state) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** @param {unknown} step @param {Record<string, unknown>} decision */
+function assertEngineAcceptedStep(step, decision) {
+  const result = asRecord(step);
+  const reason = [result.reason, decision.reason].find(reason =>
+    typeof reason === 'string' && /^(MSG_RETRY(?:_RAW)?|STATUS_END|PROCESS_GUARD|PROCESS_UNAVAILABLE|NO_ACTION|AUTO_RESPONSE_FAIL)$/.test(reason));
+  if (step === false || result.ok === false || decision.engineError === true || reason) {
+    throw new Error(`Engine rejected the action: ${reason ?? result.error ?? 'unknown engine error'}.`);
   }
 }
 
@@ -1281,21 +1330,6 @@ function normalizeOptionalPositiveInteger(value) {
   if (value === undefined || value === null || value === '') return undefined;
   const number = Math.trunc(Number(value));
   return Number.isFinite(number) && number > 0 ? number : undefined;
-}
-
-/** @param {unknown} value */
-function getDecisionName(value) {
-  const decision = asRecord(value);
-  const message = asRecord(decision.message);
-  const constructorValue = message.constructor;
-  const constructorName = typeof constructorValue === 'function'
-    ? constructorValue.name
-    : asRecord(constructorValue).name;
-  return (
-    readString(decision.reason) ??
-    readString(decision.name) ??
-    readString(constructorName)
-  );
 }
 
 /**

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.6.0 — 2026-12-20
+
+### 适配 DSH 0.3.x
+
+适配 DeepSeek Harness 0.3.x（已在 `0.3.0-rc.4` 上验证）。DSH 0.2.x 请继续使用 1.5.1，DSH 0.1.x 请继续使用 1.4.0。
+
+- 兼容范围：在 `engines.dsh` 与 `peerDependencies` 中声明 `>=0.3.0-rc.1 <0.4.0-0`，`@deepseek-ai/cordis` 更新至 `^4.2.0`，Node.js 版本要求对齐为 `^24.22.3 || >=26.13.1`。
+- 游戏王模式预设按 DSH 0.3.0-rc.4 标准组合对齐：移除 0.3 已删除的 `@deepseek-ai/dsh-tool-subagent-control/list-agents`，更新 `tool-subagent-control`（`interrupt: false`）与 `tool-subagent`（`modelSelection`、`modelDiscovery`）配置，补充 `tool-cordis` 与 `tool-document`。
+- 工具取消与后台任务：取消执行时按 0.3 约定抛出 `AbortError`；开房后台监视任务在可用时同步透传 `toolCall` 关联信息。
+- 测试与发版流水线：集成测试迁移至 0.3 的 `@deepseek-ai/dsh-tool-registry-native`、`ctx.tools.execute()` 批处理入参及 `SessionData` / `SessionProjections` 服务链，同步更新兼容范围与预设解析测试。
+
+### 修复：路线校验、增量更新与联机稳定性
+
+- **路线保存校验 (`saveArtifact` / `route-validation.js`)**：改成读取引擎宿主按对局代次、活跃卡组、资源版本与检查点分支记录的结构化推进证据，不再依赖 DSH 未填充的 `conversationHistory`；修正函数构造器名导致无法识别 `SelectIdleCmd` 豁免、联机残留 `currentDecision`、`is_error: true` 结果误判成功，以及同名卡/衍生物/对手卡/迁移卡导致的误报。
+- **增量更新与缓存失效**：保持 HTTP Range 增量下载架构，移除 `?refresh=` ESM 缓存泄漏写法，并在数据提交或失败回滚后关闭两处内存卡库缓存；为对局 `runner` 与检查点标记资源版本（正在进行的对局继续使用启动时资源，下一次 `resetGame` 或开房切换新库）。禁卡表改为按规范化表名整块替换并保持一致的默认表选择；卡片数据与文本改为按层成对更新并安全处理升级/部分损坏行；补齐 `RemoteZip` EOCD/中央目录边界校验、瞬态 HTTP（`408/429/502/503/504`）退避重试、Windows `curl.exe` 超时透传及 `patches/*.lua` 基础脚本更新，并用唯一临时文件名与写前回滚避免半提交。同步清理 `card-data-updater.js` 中旧整包安装路径的无用私有代码。
+- **YGOPro2 联机开房与 `duelWatcher`**：使 `YGOPro2DuelRunner` 的 `dispose()`/`destroyDuel()` 可重入等待端口、策略连接、子进程退出和临时目录清理；开房、重开、关房、清理与宿主退出会先等待旧房间释放；修复等待报错返 `ok: true`、吞 `spawn` 报错及关房后状态残留问题，并同步客户端所需的 `strings.conf` 与 `test-strings.conf`。房间与 `duelWatcher` 绑定唯一 `roomId`，单会话仅保留一个监视任务并在换房、关房、重置与插件卸载时静默取消旧任务。
+- **并发安全性与对局原子性**：去掉异步过程修改全局 `process.cwd()` 与替换全局 `console` 的写法，合并同会话并发首次创建；`resetGame` 改为先整体校验目标卡组与固定起手再切换对局，失败时保留原有对局；`executeAction` 合并预动作快照与自动检查点（先校验合法动作，再只取一次快照，最多保留 32 个自动点并阻止跨对局/跨资源版本误还原），并拦截引擎 `MSG_RETRY`/`STATUS_END` 等失败返回；`exportSessionDeck` 增加配置目录范围校验。
+- **DSH 插件与客户端适配**：`convertNode` 保留 `object`/`array`/`oneOf` 参数节点的说明注解；为长耗时更新/对局等待工具对齐超时预算；显式 `learnDeck({action:"activate"})` 在压缩历史后也可重新注入卡组攻略并限制会话映射大小；优化 Windows YGOPro2 客户端探测与常驻宿主冷启动锁/日志；YRP 兼容脚本缓存按源包内容隔离；补充并重构增量更新、路线校验、重置检查点、并发安全、常驻启动与联机生命周期测试，清理重复的 `skill/references/references`、空 `skill/backend/backend` 目录及过期说明。
+
 ## 1.5.1 — 2026-10-24
 
 ### 修复：效果编号标错

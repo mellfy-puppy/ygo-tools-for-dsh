@@ -42,6 +42,6 @@ export function resolveSkillConfig(env = process.env) {
 
 function readPathList(value) {
   if (typeof value !== 'string') return null;
-  const paths = value.split(';').map((item) => item.trim()).filter(Boolean).map(resolve);
+  const paths = value.split(';').map((item) => item.trim()).filter(Boolean).map(path => resolve(path));
   return paths.length > 0 ? paths : null;
 }
